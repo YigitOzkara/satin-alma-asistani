@@ -120,6 +120,16 @@ class JobKPIs(BaseModel):
     manual_offers: int = 0
 
 
+class SourceHealthItem(BaseModel):
+    source_key: str
+    source_name: str
+    enabled: bool = True
+    state: str = "READY"  # ACTIVE_DATA | ACTIVE_EMPTY | BLOCKED | DISABLED | READY
+    label: str = "Aktif / Hazır"
+    verified_count: int = 0
+    reason: str = ""
+
+
 class JobDetailResponse(BaseModel):
     job_id: str
     filename_masked: str
@@ -131,3 +141,5 @@ class JobDetailResponse(BaseModel):
     updated_at: str
     items: List[ItemComparisonResponse] = Field(default_factory=list)
     kpis: JobKPIs = Field(default_factory=JobKPIs)
+    source_health: List[SourceHealthItem] = Field(default_factory=list)
+    all_auto_unverified: bool = False

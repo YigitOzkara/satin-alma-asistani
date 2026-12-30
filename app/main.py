@@ -30,6 +30,7 @@ from app.models import (
     ManualRFQRequest,
     OfferResult,
     PriceStatus,
+    SourceHealthItem,
     UpdateItemsRequest,
 )
 from app.parsers.docx_parser import parse_docx
@@ -105,6 +106,97 @@ def _build_job_detail(job_id: str) -> JobDetailResponse:
         manual_offers=manual_offers,
     )
 
+    # Kaynak sağlık özeti (tüm kayıtlı kaynaklar)
+    auto_offers_by_source: Dict[str, List[OfferResult]] = {}
+    auto_verified_total = 0
+    for offer in all_offers:
+        if offer.is_manual:
+            continue
+        auto_offers_by_source.setdefault(offer.source_key, []).append(offer)
+        if offer.status in {PriceStatus.VERIFIED.value, PriceStatus.UNIT_WARNING.value}:
+            auto_verified_total += 1
+
+    has_compared = job["status"] in {JobStatus.COMPARED.value, JobStatus.EXPORTED.value}
+    source_health: List[SourceHealthItem] = []
+    for meta in get_connector_metadata(include_disabled=True):
+        s_key = meta["source_key"]
+        s_name = meta["source_name"]
+        enabled = bool(meta.get("enabled", True))
+        d_reason = str(meta.get("disabled_reason") or "")
+        s_offers = auto_offers_by_source.get(s_key, [])
+
+        if not enabled and not s_offers:
+            source_health.append(
+                SourceHealthItem(
+                    source_key=s_key,
+                    source_name=s_name,
+                    enabled=False,
+                    state="DISABLED",
+                    label="Engellendi / Kapalı",
+                    verified_count=0,
+                    reason=d_reason,
+                )
+            )
+            continue
+
+        v_count = sum(
+            1
+            for o in s_offers
+            if o.status in {PriceStatus.VERIFIED.value, PriceStatus.UNIT_WARNING.value}
+        )
+        if v_count > 0:
+            source_health.append(
+                SourceHealthItem(
+                    source_key=s_key,
+                    source_name=s_name,
+                    enabled=enabled,
+                    state="ACTIVE_DATA",
+                    label=f"Aktif / Veri Döndü ({v_count})",
+                    verified_count=v_count,
+                )
+            )
+        elif s_offers:
+            joined_notes = " ".join(o.notes.lower() for o in s_offers)
+            if any(k in joined_notes for k in ("waf", "403", "429", "zaman aşımı", "bağlantı")):
+                source_health.append(
+                    SourceHealthItem(
+                        source_key=s_key,
+                        source_name=s_name,
+                        enabled=enabled,
+                        state="BLOCKED",
+                        label="Engellendi / Erişim Hatası",
+                        verified_count=0,
+                        reason=s_offers[0].notes,
+                    )
+                )
+            else:
+                source_health.append(
+                    SourceHealthItem(
+                        source_key=s_key,
+                        source_name=s_name,
+                        enabled=enabled,
+                        state="ACTIVE_EMPTY",
+                        label="Aktif / Eşleşme Yok",
+                        verified_count=0,
+                        reason=s_offers[0].notes,
+                    )
+                )
+        else:
+            source_health.append(
+                SourceHealthItem(
+                    source_key=s_key,
+                    source_name=s_name,
+                    enabled=enabled,
+                    state="ACTIVE_EMPTY" if has_compared else "READY",
+                    label="Aktif / Sorgulanmadı" if has_compared else "Aktif / Hazır",
+                    verified_count=0,
+                )
+            )
+
+    all_auto_unverified = bool(
+        (has_compared or any(auto_offers_by_source.values())) and auto_verified_total == 0
+    )
+
     return JobDetailResponse(
         job_id=job["job_id"],
         filename_masked=job["filename_masked"],
@@ -116,6 +208,8 @@ def _build_job_detail(job_id: str) -> JobDetailResponse:
         updated_at=job["updated_at"],
         items=item_responses,
         kpis=kpis,
+        source_health=source_health,
+        all_auto_unverified=all_auto_unverified,
     )
 
 
@@ -159,13 +253,27 @@ async def health():
         "request_timeout_seconds": settings.request_timeout_seconds,
         "max_concurrent_requests": settings.max_concurrent_requests,
         "max_upload_mb": settings.max_upload_mb,
-        "sources": [s["source_key"] for s in get_connector_metadata()],
+        "sources": [s["source_key"] for s in get_connector_metadata(include_disabled=False)],
+        "disabled_sources": [
+            s["source_key"] for s in get_connector_metadata(include_disabled=True) if not s["enabled"]
+        ],
     }
 
 
 @app.get("/api/sources")
 async def list_sources():
-    return {"sources": get_connector_metadata(), "demo_mode": settings.demo_mode}
+    return {
+        "sources": get_connector_metadata(include_disabled=True),
+        "demo_mode": settings.demo_mode,
+    }
+
+
+@app.get("/api/sources/health")
+async def sources_health():
+    return {
+        "demo_mode": settings.demo_mode,
+        "sources": get_connector_metadata(include_disabled=True),
+    }
 
 
 @app.get("/api/jobs")

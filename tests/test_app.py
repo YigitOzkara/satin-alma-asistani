@@ -47,7 +47,12 @@ def test_health_and_sources():
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
-    assert len(body["sources"]) == 5
+    assert len(body["sources"]) == 6
+    assert set(body["disabled_sources"]) == {"koctas", "trendyol", "hepsiburada"}
+
+    rs = client.get("/api/sources/health")
+    assert rs.status_code == 200
+    assert len(rs.json()["sources"]) == 9
 
 
 def test_log_masking():
@@ -226,8 +231,12 @@ def test_end_to_end_demo_edit_compare_rfq_export():
     assert r_cmp.status_code == 200
     cmp_job = r_cmp.json()
     assert cmp_job["status"] == "COMPARED"
-    assert cmp_job["kpis"]["total_offers"] == 20  # 4 kalem x 5 kaynak
+    assert cmp_job["kpis"]["total_offers"] == 24  # 4 kalem x 6 aktif kaynak
     assert cmp_job["kpis"]["winner_items"] >= 3
+    assert cmp_job["all_auto_unverified"] is False
+    health_map = {s["source_key"]: s for s in cmp_job["source_health"]}
+    assert health_map["yapimarka"]["state"] == "ACTIVE_DATA"
+    assert health_map["koctas"]["state"] == "DISABLED"
 
     # Tekzen boya kalemi için birim uyarısı doğrula
     paint_item = cmp_job["items"][3]
@@ -312,10 +321,11 @@ def test_live_mode_graceful_failure_returns_unverified():
         r_cmp = client.post(f"/api/jobs/{job_id}/compare", json={"use_cache": False})
         assert r_cmp.status_code == 200
         offers = r_cmp.json()["items"][0]["offers"]
-        assert len(offers) == 5
+        assert len(offers) == 6
         assert all(o["status"] == PriceStatus.UNVERIFIED.value for o in offers)
         assert all(o["source_url"] is None for o in offers)
         assert all(o["is_cheapest_winner"] is False for o in offers)
+        assert r_cmp.json()["all_auto_unverified"] is True
 
     # 2) HTTP 403 / WAF
     req = httpx.Request("GET", "https://example.com")
@@ -402,15 +412,15 @@ def test_live_mode_negative_and_positive_sqlite_cache():
     )
     job_id = r.json()["job_id"]
 
-    # Negatif önbellek: ilk çağrıda 5 istek atılır, ikincisinde 0 ek istek atılır
+    # Negatif önbellek: ilk çağrıda 6 aktif kaynak için istek atılır, ikincisinde 0 ek istek atılır
     mock_fail = AsyncMock(side_effect=httpx.TimeoutException("timeout"))
     with patch("app.connectors.base.BaseConnector._fetch_html", new=mock_fail):
         r1 = client.post(f"/api/jobs/{job_id}/compare", json={"use_cache": True})
         assert r1.status_code == 200
-        assert mock_fail.await_count == 5
+        assert mock_fail.await_count == 6
         r2 = client.post(f"/api/jobs/{job_id}/compare", json={"use_cache": True})
         assert r2.status_code == 200
-        assert mock_fail.await_count == 5
+        assert mock_fail.await_count == 6
 
     # Pozitif önbellek: Bauhaus için gerçek kart HTML'i ikinci çağrıda önbellekten gelir
     bauhaus_html = """
@@ -509,3 +519,122 @@ def test_render_deployment_files_and_demo_badge():
     app_js = (root / "app" / "static" / "app.js").read_text(encoding="utf-8")
     assert "Ürün Linki ↗" in app_js
     assert "(Demo)" in app_js
+
+
+def test_strict_material_matcher_rejects_accessories():
+    from app.core.matcher import assess_material_match
+
+    # Negatif aksesuar / yan ürün vakaları (reddedilmeli)
+    neg_cases = [
+        (MaterialItem(row_index=1, raw_name="Tuğla", unit="adet"), "Geberit Pisuvar Tuğla Duvar Montaj Vidası"),
+        (MaterialItem(row_index=1, raw_name="Tuğla", unit="adet"), "8x80 Tuğla Dübeli 100 Adet"),
+        (MaterialItem(row_index=1, raw_name="Çimento", unit="kg"), "Silikon Çimento Kalıbı Yuvarlak"),
+        (MaterialItem(row_index=1, raw_name="Çimento", unit="kg"), "Plastik Harç ve Çimento Kovası 20 L"),
+        (MaterialItem(row_index=1, raw_name="Çimento", unit="kg"), "T-One Cement Çimento Mat Porselen Tezgah"),
+        (MaterialItem(row_index=1, raw_name="Demir", unit="adet"), "Demir Boru Askısı Kelepçesi"),
+        (MaterialItem(row_index=1, raw_name="Alçıpan Levha", unit="adet"), "Alçıpan Vidası 3,5x35 mm 100 Adet"),
+        (MaterialItem(row_index=1, raw_name="İç Cephe Boyası", unit="adet"), "Luna Boya Fırçası No 60"),
+        (MaterialItem(row_index=1, raw_name="Silikon Mastik", unit="adet"), "Sıcak Silikon Tabancası 40W"),
+        (MaterialItem(row_index=1, raw_name="Laminat Parke", unit="m2"), "Ses Yalıtımı 3mm Parke Altı Şilte"),
+        (MaterialItem(row_index=1, raw_name="Laminat Parke", unit="m2"), "Torex Laminat Parke Çivisi Başsız Sarı Fosfat 2x30 mm"),
+        (MaterialItem(row_index=1, raw_name="Tuğla", unit="adet"), "BOSCH EXPERT Tuğla ve Ahşap Delme Pançı 32 mm"),
+    ]
+    for item, title in neg_cases:
+        res = assess_material_match(item, title)
+        assert res.is_rejected is True, f"Reddedilmeliydi: {item.raw_name} -> {title} ({res})"
+
+    # Pozitif eşleşmeler (>= 0.70 olmalı)
+    pos_cases = [
+        (MaterialItem(row_index=1, raw_name="Portland Çimento 42,5R", unit="kg"), "Portland Çimento CEM II 42,5R 50 kg Torba"),
+        (MaterialItem(row_index=1, raw_name="Alçıpan Vidası", unit="adet"), "Yıldız Başlı Alçıpan Vidası 3,5x35 mm"),
+        (MaterialItem(row_index=1, raw_name="İç Cephe Boyası", brand_spec="Beyaz", unit="adet"), "Permolit Beyaz İç Cephe Boyası 12L"),
+    ]
+    for item, title in pos_cases:
+        res = assess_material_match(item, title)
+        assert res.is_rejected is False, f"Kabul edilmeliydi: {item.raw_name} -> {title} ({res})"
+        assert res.confidence >= 0.70, f"Güven >= 0.70 olmalıydı: {item.raw_name} -> {title} ({res})"
+
+
+def test_comparator_blocks_auto_winner_below_70_confidence():
+    item = MaterialItem(
+        item_id="i1",
+        row_index=1,
+        raw_name="İç Cephe Boyası",
+        brand_spec="Beyaz",
+        quantity=1,
+        unit="adet",
+    )
+    offers = [
+        OfferResult(
+            source_key="conflict",
+            source_name="Düşük Güven Kaynak",
+            product_title="Polisan Dış Cephe Boyası Beyaz 2,5 Lt",  # iç/dış çakışması -> max 0.55
+            raw_price=100.0,
+            offer_unit="adet",
+            pack_size=1.0,
+            status=PriceStatus.VERIFIED.value,
+            source_url="https://example.com/dis-boya",
+            fetched_at=utc_now_iso(),
+        ),
+        OfferResult(
+            source_key="exact",
+            source_name="Yüksek Güven Kaynak",
+            product_title="Permolit İç Cephe Boyası Beyaz 12 L",
+            raw_price=950.0,
+            offer_unit="adet",
+            pack_size=1.0,
+            status=PriceStatus.VERIFIED.value,
+            source_url="https://example.com/ic-boya",
+            fetched_at=utc_now_iso(),
+        ),
+    ]
+    evaluated = evaluate_item_offers(item, offers)
+    winners = [o for o in evaluated if o.is_cheapest_winner]
+    assert len(winners) == 1
+    assert winners[0].source_key == "exact"
+    low_offer = next(o for o in evaluated if o.source_key == "conflict")
+    assert low_offer.confidence_score < 0.70
+    assert "%70" in low_offer.notes
+
+
+def test_direct_product_url_and_new_connectors_parsers():
+    from app.connectors.base import _is_direct_product_url
+    from app.connectors.source_6 import YapimarkaConnector
+    from app.connectors.source_7 import KolayYapiConnector
+
+    # Arama/kategori/marka linkleri reddedilmeli
+    assert _is_direct_product_url("https://www.yapimarka.com/arama?q=boya", "https://www.yapimarka.com") is False
+    assert _is_direct_product_url("https://www.kolayyapi.com/arama/parke", "https://www.kolayyapi.com") is False
+    assert _is_direct_product_url("https://www.bauhaus.com.tr/search?q=silikon", "https://www.bauhaus.com.tr") is False
+    assert _is_direct_product_url("https://www.kolayyapi.com/kategori/laminat-parke", "https://www.kolayyapi.com") is False
+    assert _is_direct_product_url("https://www.kolayyapi.com/marka/agt", "https://www.kolayyapi.com") is False
+    # Gerçek ürün linkleri kabul edilmeli
+    assert _is_direct_product_url("https://www.yapimarka.com/kalekim-siva-25-kg", "https://www.yapimarka.com") is True
+    assert _is_direct_product_url("https://www.kolayyapi.com/urun/vario-clic-unye", "https://www.kolayyapi.com") is True
+
+    ym_html = """
+    <html><body><a href="/kalekim-saten-siva-25-kg"><div class="urun-kart">
+      <span class="urun-kart-marka">Kalekim</span>
+      <h3 class="urun-kart-ad">Bi'Boya İç Cephe Boyası Beyaz 25 Kg</h3>
+      <div class="tabular">₺3.000,00</div>
+    </div></a></body></html>
+    """
+    item_boya = MaterialItem(row_index=1, raw_name="İç Cephe Boyası", brand_spec="Beyaz", unit="adet")
+    ym_res = YapimarkaConnector()._extract_best_product(ym_html, item_boya)
+    assert ym_res is not None
+    assert ym_res["price"] == pytest.approx(3000.0)
+    assert ym_res["currency"] == "TRY"
+    assert ym_res["url"] == "https://www.yapimarka.com/kalekim-saten-siva-25-kg"
+
+    idea_html = """
+    <html><body><div class="showcase">
+      <div class="showcase-brand"><a>Vario</a></div>
+      <div class="showcase-title"><a href="/urun/vario-clic-laminat-parke">Clic 8 mm Laminat Parke</a></div>
+      <div class="showcase-price"><div class="showcase-price-old">550,00 TL</div><div class="showcase-price-new">445,46 TL</div></div>
+    </div></body></html>
+    """
+    item_parke = MaterialItem(row_index=1, raw_name="Laminat Parke", unit="m2")
+    ky_res = KolayYapiConnector()._extract_best_product(idea_html, item_parke)
+    assert ky_res is not None
+    assert ky_res["price"] == pytest.approx(445.46)
+    assert ky_res["url"] == "https://www.kolayyapi.com/urun/vario-clic-laminat-parke"

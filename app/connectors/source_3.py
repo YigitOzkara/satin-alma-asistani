@@ -11,6 +11,8 @@ from bs4 import BeautifulSoup
 
 from app.connectors.base import (
     BaseConnector,
+    _detect_currency,
+    _is_direct_product_url,
     _parse_price_text,
     extract_product_from_jsonld,
     match_demo_product,
@@ -51,14 +53,18 @@ class TekzenConnector(BaseConnector):
                 brand = brand_el.get_text(" ", strip=True)
                 if brand and brand.lower() not in title.lower():
                     title = f"{brand} {title}"
-            price = _parse_price_text(price_el.get_text(" ", strip=True))
-            if not title or not price:
+            price_txt = price_el.get_text(" ", strip=True)
+            currency = _detect_currency(price_txt)
+            price = _parse_price_text(price_txt)
+            direct_url = urljoin(self.base_url, str(link_el["href"]))
+            if not title or not price or currency != "TRY" or not _is_direct_product_url(direct_url, self.base_url):
                 continue
             candidates.append(
                 {
                     "title": title,
                     "price": price,
-                    "url": urljoin(self.base_url, str(link_el["href"])),
+                    "currency": currency,
+                    "url": direct_url,
                 }
             )
         return self._pick_best_candidate(candidates, item)

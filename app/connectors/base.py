@@ -10,13 +10,13 @@ import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote_plus, urljoin
+from urllib.parse import quote, quote_plus, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup
 
 from app.config import logger, mask_query, settings
-from app.core.matcher import compute_confidence
+from app.core.matcher import assess_material_match
 from app.core.normalizer import extract_pack_hint, fold_tr
 from app.models import MaterialItem, OfferResult, PriceStatus
 
@@ -53,11 +53,121 @@ def _looks_like_waf_or_challenge(html: str) -> bool:
     return False
 
 
+_SEARCH_PATH_MARKERS: Tuple[str, ...] = (
+    "/search",
+    "/arama",
+    "/sr",
+    "/ara",
+    "/kategori/",
+    "/marka/",
+    "/sayfa/",
+)
+_SEARCH_QUERY_MARKERS: Tuple[str, ...] = (
+    "q=",
+    "text=",
+    "kelime=",
+    "k=",
+    "label=",
+    "quicksearch=",
+)
+
+
 def _is_valid_http_url(url: Optional[str]) -> bool:
     if not url:
         return False
     u = url.strip().lower()
     return u.startswith("http://") or u.startswith("https://")
+
+
+def _is_direct_product_url(url: Optional[str], base_url: str = "") -> bool:
+    """Arama/kategori/marka listesi URL'lerini reddedip yalnızca doğrudan ürün URL'lerini kabul eder."""
+    if not _is_valid_http_url(url):
+        return False
+    assert url is not None
+    parsed = urlparse(url.strip())
+    path = (parsed.path or "").lower()
+    query = (parsed.query or "").lower()
+    if len(path.strip("/")) < 2:
+        return False
+    if any(path == m.rstrip("/") or path.startswith(m) for m in _SEARCH_PATH_MARKERS):
+        return False
+    if any(m in query for m in _SEARCH_QUERY_MARKERS):
+        return False
+    if base_url:
+        base_host = (urlparse(base_url).hostname or "").lower().removeprefix("www.")
+        host = (parsed.hostname or "").lower().removeprefix("www.")
+        if base_host and host and not (host == base_host or host.endswith("." + base_host)):
+            return False
+    return True
+
+
+def _detect_currency(price_text: str) -> Optional[str]:
+    """Fiyat metninden para birimini kontrol eder; TRY dışı (USD/EUR/GBP) fiyatları reddeder."""
+    if not price_text:
+        return None
+    up = price_text.upper()
+    has_try = ("₺" in price_text) or ("TL" in up) or ("TRY" in up)
+    has_foreign = any(tok in up for tok in ("$", "USD", "€", "EUR", "£", "GBP"))
+    if has_foreign and not has_try:
+        return None
+    return "TRY"
+
+
+def extract_ideasoft_products(html: str, base_url: str) -> List[Dict[str, Any]]:
+    """IdeaSoft altyapılı yapı marketlerin `.showcase` ürün kartlarını ayrıştırır."""
+    soup = BeautifulSoup(html, "html.parser")
+    candidates: List[Dict[str, Any]] = []
+    for card in soup.select(".showcase")[:20]:
+        # Ana sayfa / öne çıkanlar vitrinini ele (gerçek arama sonuç kartları /urun/ linki taşır)
+        link_el = card.select_one(
+            ".showcase-title a[href^='/urun/'], .showcase-image a[href^='/urun/'], a[href^='/urun/']"
+        )
+        if not link_el or not link_el.get("href"):
+            continue
+        direct_url = urljoin(base_url, str(link_el["href"]))
+        if not _is_direct_product_url(direct_url, base_url):
+            continue
+
+        title_el = card.select_one(".showcase-title a, .showcase-title")
+        title = (
+            title_el.get_text(" ", strip=True)
+            if title_el and title_el.get_text(strip=True)
+            else str(link_el.get("title") or "").strip()
+        )
+        brand_el = card.select_one(".showcase-brand a, .showcase-brand")
+        if brand_el:
+            brand = brand_el.get_text(" ", strip=True)
+            if brand and brand.lower() not in title.lower():
+                title = f"{brand} {title}"
+
+        price_el = card.select_one(".showcase-price-new") or card.select_one(".showcase-price")
+        if not title or not price_el:
+            continue
+        price_txt = price_el.get_text(" ", strip=True)
+        currency = _detect_currency(price_txt)
+        if currency != "TRY":
+            continue
+        price = _parse_price_text(price_txt)
+        if not price or price <= 0:
+            continue
+        candidates.append(
+            {
+                "title": title,
+                "price": price,
+                "currency": currency,
+                "url": direct_url,
+            }
+        )
+    return candidates
+
+
+def _clean_live_query(text: str) -> str:
+    """Ölçü/parantez kodlarını temizleyip yapı market aramasına uygun sorgu üretir."""
+    cleaned = re.sub(r"\([^)]*\)", " ", text)
+    cleaned = re.sub(r"\b(?:cem\s*i{1,3}|42[.,]5r?|32[.,]5r?|ø\d+|q\d+)\b", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b\d+(?:[.,]\d+)?\s*(?:x\s*\d+(?:[.,]\d+)?)?\s*(?:mm|cm|m2|m²|kg|gr|lt|ml|l)\b", " ", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -,;")
+    return cleaned or text.strip()
 
 
 def utc_now_iso() -> str:
@@ -273,7 +383,10 @@ class BaseConnector(ABC):
     source_name: str = ""
     base_url: str = ""
     search_url_template: str = ""
+    search_uses_path: bool = False
     category_note: str = ""
+    enabled: bool = True
+    disabled_reason: str = ""
     price_selectors: Tuple[str, ...] = ()
     title_selectors: Tuple[str, ...] = ()
     link_selectors: Tuple[str, ...] = ()
@@ -283,13 +396,27 @@ class BaseConnector(ABC):
         self._last_request_ts = 0.0
 
     def build_search_url(self, query: str) -> str:
-        return self.search_url_template.format(q=quote_plus(query.strip()))
+        q_clean = query.strip()
+        if self.search_uses_path:
+            return self.search_url_template.format(q=quote(q_clean))
+        return self.search_url_template.format(q=quote_plus(q_clean))
 
     def build_query(self, item: MaterialItem) -> str:
         parts = [item.raw_name.strip()]
         if item.brand_spec.strip():
             parts.append(item.brand_spec.strip())
         return " ".join(parts)
+
+    def build_live_queries(self, item: MaterialItem) -> List[str]:
+        """Canlı arama için en fazla 2 temizlenmiş sorgu döndürür (detaylı -> çekirdek)."""
+        primary = _clean_live_query(item.raw_name)
+        queries: List[str] = [primary] if primary else [item.raw_name.strip()]
+        words = [w for w in primary.split() if len(w) > 1]
+        if len(words) >= 3:
+            core = " ".join(words[-2:])
+            if fold_tr(core) != fold_tr(primary):
+                queries.append(core)
+        return queries[:2]
 
     async def _respect_rate_limit(self) -> None:
         min_interval = 1.0 / max(0.1, settings.rate_limit_per_source_rps)
@@ -405,46 +532,72 @@ class BaseConnector(ABC):
         self,
         candidates: List[Dict[str, Any]],
         item: MaterialItem,
-        min_confidence: float = 0.22,
+        min_confidence: float = 0.45,
     ) -> Optional[Dict[str, Any]]:
-        """Aday ürün kartları içinden güven skoru en yüksek ve ilgili ürünü seçer."""
+        """Sıkı malzeme/aksesuar filtresini geçen ve doğrudan ürün URL'si olan en iyi adayı seçer."""
         best: Optional[Tuple[float, Dict[str, Any]]] = None
         for cand in candidates:
             title = str(cand.get("title") or "").strip()
             price = cand.get("price")
+            currency = str(cand.get("currency") or "TRY").upper()
             url = str(cand.get("url") or "").strip()
             if not title or not isinstance(price, (int, float)) or price <= 0:
                 continue
-            if not _is_valid_http_url(url):
+            if currency != "TRY":
                 continue
-            score = compute_confidence(item, title, unit_compatible=True)
-            if score < min_confidence:
+            if not _is_direct_product_url(url, self.base_url):
                 continue
-            if best is None or score > best[0]:
-                best = (score, {"title": title, "price": float(price), "url": url})
+            assessment = assess_material_match(item, title, unit_compatible=True)
+            if assessment.is_rejected or assessment.confidence < min_confidence:
+                continue
+            if best is None or assessment.confidence > best[0]:
+                best = (
+                    assessment.confidence,
+                    {
+                        "title": title,
+                        "price": float(price),
+                        "currency": "TRY",
+                        "url": url,
+                    },
+                )
         return best[1] if best is not None else None
 
     async def _live_search(self, item: MaterialItem) -> OfferResult:
-        query = self.build_query(item)
-        search_url = self.build_search_url(query)
-        logger.info("Canlı sorgu: source=%s %s", self.source_key, mask_query(query))
-        html = await self._fetch_html(search_url)
+        parsed: Optional[Dict[str, Any]] = None
+        saw_waf = False
 
-        if _looks_like_waf_or_challenge(html):
+        for query in self.build_live_queries(item):
+            search_url = self.build_search_url(query)
+            logger.info("Canlı sorgu: source=%s %s", self.source_key, mask_query(query))
+            html = await self._fetch_html(search_url)
+            if _looks_like_waf_or_challenge(html):
+                saw_waf = True
+                break
+            parsed = self._extract_best_product(html, item)
+            if parsed:
+                break
+
+        if saw_waf:
             return self._unverified_offer("WAF / bot koruması algılandı.")
 
-        parsed = self._extract_best_product(html, item)
         if not parsed:
             return self._unverified_offer(
-                "Boş sonuç veya sayfa seçicisi eşleşmedi."
+                "Uygun yapı malzemesi eşleşmesi bulunamadı veya aksesuar elendi."
             )
 
         title = str(parsed.get("title") or "").strip()
         price = parsed.get("price")
+        currency = str(parsed.get("currency") or "TRY").upper()
         direct_url = str(parsed.get("url") or "").strip()
-        if not title or not price or float(price) <= 0 or not _is_valid_http_url(direct_url):
+        if (
+            not title
+            or not price
+            or float(price) <= 0
+            or currency != "TRY"
+            or not _is_direct_product_url(direct_url, self.base_url)
+        ):
             return self._unverified_offer(
-                "Doğrudan ürün bağlantısı veya geçerli fiyat çıkarılamadı."
+                "Doğrudan ürün bağlantısı, TRY para birimi veya geçerli fiyat doğrulanamadı."
             )
 
         hint_unit, hint_val = extract_pack_hint(title)
@@ -481,6 +634,11 @@ class BaseConnector(ABC):
         if use_demo:
             return self._demo_search(item)
 
+        if not self.enabled:
+            return self._unverified_offer(
+                self.disabled_reason or "Kaynak WAF/erişim engeli nedeniyle devre dışı."
+            )
+
         try:
             return await self._live_search(item)
         except httpx.TimeoutException:
@@ -504,10 +662,12 @@ class BaseConnector(ABC):
             logger.warning("Kaynak hatası: source=%s err=%s", self.source_key, exc.__class__.__name__)
             return self._unverified_offer(f"Fiyat doğrulanamadı ({exc.__class__.__name__}).")
 
-    def metadata(self) -> Dict[str, str]:
+    def metadata(self) -> Dict[str, Any]:
         return {
             "source_key": self.source_key,
             "source_name": self.source_name,
             "base_url": self.base_url,
             "category_note": self.category_note,
+            "enabled": self.enabled,
+            "disabled_reason": self.disabled_reason,
         }

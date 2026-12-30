@@ -25,6 +25,8 @@ class HepsiburadaConnector(BaseConnector):
     base_url = "https://www.hepsiburada.com"
     search_url_template = "https://www.hepsiburada.com/ara?q={q}"
     category_note = "Geniş tedarikçi ağı, kurumsal fatura uyumlu yapı market kategorisi."
+    enabled = False
+    disabled_reason = "WAF / Güvenlik engeli (HTTP 403) ve pazaryeri gürültüsü"
     title_selectors = ("[data-test-id='product-card-name']", "h3")
     price_selectors = ("[data-test-id='price-current-price']", ".price-value")
     link_selectors = ("a[href*='-p-']", "li[class*='productListContent'] a[href]")

@@ -162,6 +162,9 @@
   function reasonTagFromNotes(notes) {
     if (!notes) return "";
     const low = String(notes).toLowerCase();
+    if (low.includes("aksesuar") || low.includes("yan ürün") || low.includes("ana ürün kelimesi")) {
+      return "Eşleşme Reddedildi";
+    }
     if (low.includes("waf") || low.includes("403") || low.includes("bot") || low.includes("erişim engeli")) {
       return "WAF / Erişim Engeli";
     }
@@ -199,6 +202,38 @@
     return html;
   }
 
+  function renderSourceHealth(healthList) {
+    const bar = el("sourceHealthBar");
+    if (!bar) return;
+    if (!healthList || !healthList.length) {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+      return;
+    }
+    bar.classList.remove("hidden");
+    const pills = healthList
+      .map((s) => {
+        let cls = "health-ready";
+        let icon = "○";
+        if (s.state === "ACTIVE_DATA") {
+          cls = "health-ok";
+          icon = "●";
+        } else if (s.state === "BLOCKED") {
+          cls = "health-blocked";
+          icon = "▲";
+        } else if (s.state === "DISABLED") {
+          cls = "health-disabled";
+          icon = "✕";
+        }
+        const tip = s.reason ? ` title="${escapeHtml(s.reason)}"` : "";
+        return `<span class="health-pill ${cls}"${tip}>${icon} <strong>${escapeHtml(
+          s.source_name
+        )}:</strong> ${escapeHtml(s.label)}</span>`;
+      })
+      .join("");
+    bar.innerHTML = `<span class="health-bar-title">Kaynak Durumu:</span>${pills}`;
+  }
+
   function renderResults(job) {
     const sec = el("resultsSection");
     const hasOffers = (job.items || []).some((ic) => (ic.offers || []).length > 0);
@@ -207,6 +242,14 @@
       return;
     }
     sec.classList.remove("hidden");
+
+    renderSourceHealth(job.source_health || []);
+
+    const cta = el("allUnverifiedCta");
+    if (cta) {
+      if (job.all_auto_unverified) cta.classList.remove("hidden");
+      else cta.classList.add("hidden");
+    }
 
     const k = job.kpis || {};
     el("kpiTotalItems").textContent = k.total_items ?? 0;
@@ -471,14 +514,34 @@
   }
 
   function openRfqModal(itemId, itemName, itemUnit) {
-    el("rfqItemId").value = itemId;
-    el("rfqItemLabel").textContent = `Kalem: ${itemName} (Talep birimi: ${itemUnit})`;
+    const sel = el("rfqItemSelect");
+    const items = (currentJob && currentJob.items) ? currentJob.items : [];
+    if (sel && items.length) {
+      sel.innerHTML = items
+        .map(
+          (ic) =>
+            `<option value="${escapeHtml(ic.item.item_id)}" data-name="${escapeHtml(
+              ic.item.raw_name
+            )}" data-unit="${escapeHtml(ic.item.unit)}">${ic.item.row_index}. ${escapeHtml(
+              ic.item.raw_name
+            )} (${escapeHtml(ic.item.unit)})</option>`
+        )
+        .join("");
+      sel.value = itemId || items[0].item.item_id;
+    }
+    const activeOpt = sel && sel.selectedOptions ? sel.selectedOptions[0] : null;
+    const finalId = itemId || (activeOpt ? activeOpt.value : "");
+    const finalName = itemName || (activeOpt ? activeOpt.dataset.name : "");
+    const finalUnit = itemUnit || (activeOpt ? activeOpt.dataset.unit : "adet");
+
+    el("rfqItemId").value = finalId;
+    el("rfqItemLabel").textContent = `Kalem: ${finalName} (Talep birimi: ${finalUnit})`;
     el("rfqSupplier").value = "";
     el("rfqPrice").value = "";
     el("rfqUnit").value = ["adet", "kg", "m2", "paket", "torba", "kutu", "kova", "rulo"].includes(
-      itemUnit.toLowerCase()
+      finalUnit.toLowerCase()
     )
-      ? itemUnit.toLowerCase()
+      ? finalUnit.toLowerCase()
       : "adet";
     el("rfqPackSize").value = "1";
     el("rfqUrl").value = "";
@@ -595,6 +658,28 @@
   el("closeRfqModal").addEventListener("click", closeRfqModal);
   el("cancelRfqBtn").addEventListener("click", closeRfqModal);
   el("rfqForm").addEventListener("submit", submitRfq);
+  const rfqSel = el("rfqItemSelect");
+  if (rfqSel) {
+    rfqSel.addEventListener("change", (e) => {
+      const opt = e.target.selectedOptions[0];
+      if (!opt) return;
+      el("rfqItemId").value = opt.value;
+      const u = opt.dataset.unit || "adet";
+      el("rfqItemLabel").textContent = `Kalem: ${opt.dataset.name} (Talep birimi: ${u})`;
+      if (["adet", "kg", "m2", "paket", "torba", "kutu", "kova", "rulo"].includes(u.toLowerCase())) {
+        el("rfqUnit").value = u.toLowerCase();
+      }
+    });
+  }
+  const ctaBtn = el("ctaOpenRfqBtn");
+  if (ctaBtn) {
+    ctaBtn.addEventListener("click", () => {
+      if (currentJob && currentJob.items && currentJob.items.length) {
+        const first = currentJob.items[0].item;
+        openRfqModal(first.item_id, first.raw_name, first.unit);
+      }
+    });
+  }
 
   el("recentJobsSelect").addEventListener("change", async (e) => {
     const id = e.target.value;

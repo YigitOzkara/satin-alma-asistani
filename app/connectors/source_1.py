@@ -25,6 +25,8 @@ class KoctasConnector(BaseConnector):
     base_url = "https://www.koctas.com.tr"
     search_url_template = "https://www.koctas.com.tr/search/?text={q}"
     category_note = "Türkiye geneli büyük yapı market; inşaat, boya, seramik ve hırdavat."
+    enabled = False
+    disabled_reason = "Akamai WAF erişim engeli (HTTP 403)"
     title_selectors = (".product-item__name", "h3.product-name", "a.product-title")
     price_selectors = (".product-item__price", ".price-sales", ".product-price")
     link_selectors = (".product-item a[href]", "a.product-title[href]")

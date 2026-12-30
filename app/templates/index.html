@@ -113,9 +113,9 @@
         <div class="source-list">
           <span class="toolbar-label">Fiyat Kaynakları:</span>
           {% for src in sources %}
-          <label class="checkbox-pill" title="{{ src.category_note }}">
-            <input type="checkbox" class="source-checkbox" value="{{ src.source_key }}" checked />
-            <span>{{ src.source_name }}</span>
+          <label class="checkbox-pill {% if not src.enabled %}checkbox-pill-disabled{% endif %}" title="{{ src.disabled_reason if not src.enabled else src.category_note }}">
+            <input type="checkbox" class="source-checkbox" value="{{ src.source_key }}" {% if src.enabled %}checked{% else %}disabled{% endif %} />
+            <span>{{ src.source_name }}{% if not src.enabled %} <small>(Kapalı)</small>{% endif %}</span>
           </label>
           {% endfor %}
         </div>
@@ -154,9 +154,19 @@
         </div>
       </div>
 
+      <div id="sourceHealthBar" class="source-health-bar hidden"></div>
+
+      <div id="allUnverifiedCta" class="alert alert-rfq-cta hidden">
+        <div>
+          <strong>Hiçbir otomatik kaynaktan doğrulanmış yapı malzemesi fiyatı dönmedi.</strong>
+          <div class="muted">Aksesuar eşleşmeleri ve WAF/erişim engelli kaynaklar elendi. Doğrudan tedarikçi teklifinizi ekleyerek karşılaştırmaya devam edebilirsiniz.</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="ctaOpenRfqBtn">+ Hemen Manuel Teklif / RFQ Gir</button>
+      </div>
+
       <div class="rule-note">
         <strong>İş Kuralı:</strong> Ham fiyat değil, normalize birim fiyat (<code>TL/adet</code>, <code>TL/kg</code>, <code>TL/m2</code>, <code>TL/paket</code>) kıyaslanır.
-        Geçerli <code>source_url</code> ve <code>fetched_at</code> olmayan teklifler otomatik "En Ucuz Kazanan" olarak işaretlenmez.
+        Geçerli <code>source_url</code>, <code>fetched_at</code> ve en az <strong>%70 güven skoru</strong> olmayan otomatik teklifler "En Ucuz Kazanan" olarak işaretlenmez.
         {% if not demo_mode %}
         <div class="live-helper-note">
           <strong>Canlı Mod Notu:</strong> WAF/erişim engeli veya zaman aşımı dönen kaynaklar <strong>"Fiyat doğrulanamadı"</strong> olarak ayrı rozetle işaretlenir; ilgili satırdaki <strong>+ Manuel Teklif Gir</strong> düğmesiyle teklifinizi hızlıca ekleyebilirsiniz.
@@ -177,6 +187,10 @@
       </div>
       <form id="rfqForm">
         <input type="hidden" id="rfqItemId" />
+        <label class="full-width" id="rfqItemSelectWrap">
+          Malzeme Kalemi
+          <select id="rfqItemSelect"></select>
+        </label>
         <p class="muted" id="rfqItemLabel"></p>
 
         <div class="form-grid">

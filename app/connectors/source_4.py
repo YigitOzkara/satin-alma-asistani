@@ -25,6 +25,8 @@ class TrendyolConnector(BaseConnector):
     base_url = "https://www.trendyol.com"
     search_url_template = "https://www.trendyol.com/sr?q={q}"
     category_note = "Yüksek satıcı çeşitliliği ve rekabetçi yapı market/hırdavat pazaryeri."
+    enabled = False
+    disabled_reason = "Cloudflare WAF engeli (HTTP 403) ve pazaryeri gürültüsü"
     title_selectors = (".prdct-desc-cntnr-name", ".product-down .prdct-desc-cntnr-ttl-w", "h3")
     price_selectors = (".prc-box-dscntd", ".prc-box-sllng", ".price-item")
     link_selectors = (".p-card-chldrn-cntnr a[href]", "a[href*='-p-']")

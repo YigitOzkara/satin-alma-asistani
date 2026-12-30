@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from app.core.matcher import compute_confidence
+from app.core.matcher import MIN_WINNER_CONFIDENCE, assess_material_match
 from app.core.normalizer import normalize_offer_price
 from app.models import MaterialItem, OfferResult, PriceStatus
 
@@ -24,11 +24,13 @@ def evaluate_item_offers(
     item: MaterialItem,
     offers: List[OfferResult],
 ) -> List[OfferResult]:
-    """Bir kalem için tüm teklifleri normalize eder, güven skoru atar ve kazananı seçer.
+    """Bir kalem için tüm teklifleri normalize eder, sıkı eşleştirir ve kazananı seçer.
 
-    KRİTİK İŞ KURALI:
+    KRİTİK İŞ KURALLARI:
     - Ham fiyat değil, normalize birim fiyat (TL/adet, TL/kg, TL/m2, TL/paket) kıyaslanır.
+    - Aksesuar/yan ürün veya ana kelimesi eksik başlıklar reddedilir ('Fiyat doğrulanamadı').
     - source_url veya fetched_at yoksa otomatik 'en ucuz kazanan' KESİNLİKLE işaretlenmez.
+    - Otomatik tekliflerde güven skoru < 0.70 ise otomatik 'en ucuz kazanan' seçilmez.
     - Dönüşüm belirsizse 'Birim uyarısı' bayrağı atanır.
     """
     evaluated: List[OfferResult] = []
@@ -65,15 +67,34 @@ def evaluate_item_offers(
             else:
                 o.status = PriceStatus.MANUAL.value
         else:
-            o.confidence_score = compute_confidence(
+            assessment = assess_material_match(
                 item=item,
                 product_title=o.product_title,
                 unit_compatible=not o.unit_warning,
             )
+            o.confidence_score = assessment.confidence
+            if assessment.is_rejected:
+                o.status = PriceStatus.UNVERIFIED.value
+                o.normalized_unit = None
+                o.normalized_unit_price = None
+                o.source_url = None
+                if assessment.reason and assessment.reason not in o.notes:
+                    o.notes = f"{o.notes} | {assessment.reason}".strip(" |")
+                evaluated.append(o)
+                continue
+
+            if assessment.reason and assessment.reason not in o.notes:
+                o.notes = f"{o.notes} | {assessment.reason}".strip(" |")
+
             if o.unit_warning:
                 o.status = PriceStatus.UNIT_WARNING.value
             else:
                 o.status = PriceStatus.VERIFIED.value
+
+            if o.confidence_score < MIN_WINNER_CONFIDENCE:
+                low_note = "Güven skoru < %70 (otomatik kazanan seçilmedi)."
+                if low_note not in o.notes:
+                    o.notes = f"{o.notes} | {low_note}".strip(" |")
 
         # URL veya zaman damgası eksikliği uyarısı
         if not _has_valid_url(o.source_url) or not _has_timestamp(o.fetched_at):
@@ -94,6 +115,7 @@ def evaluate_item_offers(
             and o.status in {PriceStatus.VERIFIED.value, PriceStatus.MANUAL.value}
             and _has_valid_url(o.source_url)
             and _has_timestamp(o.fetched_at)
+            and (o.is_manual or o.confidence_score >= MIN_WINNER_CONFIDENCE)
         )
     ]
 
