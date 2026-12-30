@@ -74,7 +74,7 @@
           <p class="muted">Excel (.xlsx/.xls/.csv), PDF (.pdf) veya Word (.docx)</p>
           <div class="drop-actions">
             <button type="button" class="btn btn-primary" id="browseBtn">Dosya Seç</button>
-            <button type="button" class="btn btn-secondary" id="loadSampleBtn">Örnek Liste Yükle (Demo)</button>
+            <button type="button" class="btn btn-secondary" id="loadSampleBtn">Örnek Liste Yükle{% if demo_mode %} (Demo){% endif %}</button>
           </div>
         </div>
       </div>
@@ -157,6 +157,11 @@
       <div class="rule-note">
         <strong>İş Kuralı:</strong> Ham fiyat değil, normalize birim fiyat (<code>TL/adet</code>, <code>TL/kg</code>, <code>TL/m2</code>, <code>TL/paket</code>) kıyaslanır.
         Geçerli <code>source_url</code> ve <code>fetched_at</code> olmayan teklifler otomatik "En Ucuz Kazanan" olarak işaretlenmez.
+        {% if not demo_mode %}
+        <div class="live-helper-note">
+          <strong>Canlı Mod Notu:</strong> WAF/erişim engeli veya zaman aşımı dönen kaynaklar <strong>"Fiyat doğrulanamadı"</strong> olarak ayrı rozetle işaretlenir; ilgili satırdaki <strong>+ Manuel Teklif Gir</strong> düğmesiyle teklifinizi hızlıca ekleyebilirsiniz.
+        </div>
+        {% endif %}
       </div>
 
       <div id="comparisonList" class="comparison-list"></div>

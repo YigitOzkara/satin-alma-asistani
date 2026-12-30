@@ -16,8 +16,48 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.config import logger, mask_query, settings
+from app.core.matcher import compute_confidence
 from app.core.normalizer import extract_pack_hint, fold_tr
 from app.models import MaterialItem, OfferResult, PriceStatus
+
+_WAF_MARKERS: Tuple[str, ...] = (
+    "attention required",
+    "access denied",
+    "just a moment",
+    "cloudflare",
+    "güvenlik doğrulaması",
+    "hepsiburada | güvenlik",
+    "bot detection",
+    "cf-browser-verification",
+    "g-recaptcha",
+    "hcaptcha",
+    "turnstile",
+)
+
+
+def _looks_like_waf_or_challenge(html: str) -> bool:
+    """HTTP 200 dönen WAF / CAPTCHA / bot meydan okuma sayfalarını tespit eder."""
+    if not html:
+        return True
+    head = html[:12000].lower()
+    # Küçük sayfalarda WAF / güvenlik başlığı kontrolü
+    if len(html) < 25000:
+        if any(m in head for m in _WAF_MARKERS):
+            return True
+    else:
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", head, re.DOTALL)
+        if title_match:
+            title_txt = title_match.group(1)
+            if any(m in title_txt for m in _WAF_MARKERS):
+                return True
+    return False
+
+
+def _is_valid_http_url(url: Optional[str]) -> bool:
+    if not url:
+        return False
+    u = url.strip().lower()
+    return u.startswith("http://") or u.startswith("https://")
 
 
 def utc_now_iso() -> str:
@@ -271,16 +311,40 @@ class BaseConnector(ABC):
             "Accept-Language": "tr-TR,tr;q=0.9,en-US;q=0.7",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         }
+        timeout = httpx.Timeout(settings.request_timeout_seconds)
+        limits = httpx.Limits(
+            max_connections=max(2, settings.max_concurrent_requests * 2),
+            max_keepalive_connections=max(1, settings.max_concurrent_requests),
+        )
+        max_bytes = settings.max_response_bytes
+        chunks: List[bytes] = []
+        total = 0
         async with httpx.AsyncClient(
-            timeout=settings.request_timeout_seconds,
+            timeout=timeout,
+            limits=limits,
             follow_redirects=True,
             headers=headers,
         ) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            return resp.text
+            async with client.stream("GET", url) as resp:
+                resp.raise_for_status()
+                async for chunk in resp.aiter_bytes():
+                    if not chunk:
+                        continue
+                    remaining = max_bytes - total
+                    if remaining <= 0:
+                        break
+                    if len(chunk) > remaining:
+                        chunks.append(chunk[:remaining])
+                        total += remaining
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                encoding = resp.encoding or "utf-8"
+        raw = b"".join(chunks)
+        return raw.decode(encoding, errors="replace")
 
-    def _unverified_offer(self, search_url: str, reason: str) -> OfferResult:
+    def _unverified_offer(self, reason: str) -> OfferResult:
+        """Doğrulanamayan canlı kaynak sonucu: daima source_url=None, fiyat=None."""
         return OfferResult(
             source_key=self.source_key,
             source_name=self.source_name,
@@ -290,9 +354,11 @@ class BaseConnector(ABC):
             currency="TRY",
             offer_unit="",
             pack_size=None,
+            normalized_unit=None,
+            normalized_unit_price=None,
             confidence_score=0.0,
             status=PriceStatus.UNVERIFIED.value,
-            source_url=search_url,
+            source_url=None,
             fetched_at=utc_now_iso(),
             notes=reason,
             is_cheapest_winner=False,
@@ -321,11 +387,42 @@ class BaseConnector(ABC):
             if a and a.get("href"):
                 href = urljoin(base_url, str(a["href"]))
                 break
+        if not _is_valid_http_url(href):
+            return None
         return {
             "title": title_el.get_text(" ", strip=True),
             "price": price,
             "url": href,
         }
+
+    def _extract_best_product(self, html: str, item: MaterialItem) -> Optional[Dict[str, Any]]:
+        """Alt sınıflar tarafından çoklu kart ayrıştırmak için ezilebilir."""
+        return extract_product_from_jsonld(html, self.base_url) or self._parse_html_selectors(
+            html, self.base_url
+        )
+
+    def _pick_best_candidate(
+        self,
+        candidates: List[Dict[str, Any]],
+        item: MaterialItem,
+        min_confidence: float = 0.22,
+    ) -> Optional[Dict[str, Any]]:
+        """Aday ürün kartları içinden güven skoru en yüksek ve ilgili ürünü seçer."""
+        best: Optional[Tuple[float, Dict[str, Any]]] = None
+        for cand in candidates:
+            title = str(cand.get("title") or "").strip()
+            price = cand.get("price")
+            url = str(cand.get("url") or "").strip()
+            if not title or not isinstance(price, (int, float)) or price <= 0:
+                continue
+            if not _is_valid_http_url(url):
+                continue
+            score = compute_confidence(item, title, unit_compatible=True)
+            if score < min_confidence:
+                continue
+            if best is None or score > best[0]:
+                best = (score, {"title": title, "price": float(price), "url": url})
+        return best[1] if best is not None else None
 
     async def _live_search(self, item: MaterialItem) -> OfferResult:
         query = self.build_query(item)
@@ -333,16 +430,23 @@ class BaseConnector(ABC):
         logger.info("Canlı sorgu: source=%s %s", self.source_key, mask_query(query))
         html = await self._fetch_html(search_url)
 
-        parsed = extract_product_from_jsonld(html, self.base_url) or self._parse_html_selectors(
-            html, self.base_url
-        )
+        if _looks_like_waf_or_challenge(html):
+            return self._unverified_offer("WAF / bot koruması algılandı.")
+
+        parsed = self._extract_best_product(html, item)
         if not parsed:
             return self._unverified_offer(
-                search_url,
-                "Sayfa seçicisi eşleşmedi veya bot koruması/boş sonuç döndü.",
+                "Boş sonuç veya sayfa seçicisi eşleşmedi."
             )
 
-        title = parsed["title"]
+        title = str(parsed.get("title") or "").strip()
+        price = parsed.get("price")
+        direct_url = str(parsed.get("url") or "").strip()
+        if not title or not price or float(price) <= 0 or not _is_valid_http_url(direct_url):
+            return self._unverified_offer(
+                "Doğrudan ürün bağlantısı veya geçerli fiyat çıkarılamadı."
+            )
+
         hint_unit, hint_val = extract_pack_hint(title)
         offer_unit = hint_unit or item.unit or "adet"
         pack_size = hint_val if hint_val else 1.0
@@ -358,14 +462,14 @@ class BaseConnector(ABC):
             source_name=self.source_name,
             is_manual=False,
             product_title=title,
-            raw_price=float(parsed["price"]),
+            raw_price=float(price),
             currency="TRY",
             offer_unit=offer_unit,
             pack_size=pack_size,
             status=PriceStatus.VERIFIED.value,
-            source_url=parsed["url"] or search_url,
+            source_url=direct_url,
             fetched_at=utc_now_iso(),
-            notes="Canlı kaynak araması ile alındı.",
+            notes="Canlı kaynak araması ile doğrulandı.",
         )
 
     @abstractmethod
@@ -377,23 +481,28 @@ class BaseConnector(ABC):
         if use_demo:
             return self._demo_search(item)
 
-        search_url = self.build_search_url(self.build_query(item))
         try:
             return await self._live_search(item)
         except httpx.TimeoutException:
             logger.warning("Zaman aşımı: source=%s", self.source_key)
-            return self._unverified_offer(search_url, "Zaman aşımı oluştu.")
+            return self._unverified_offer("Zaman aşımı oluştu.")
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code if exc.response is not None else 0
             logger.warning("HTTP engeli/hata: source=%s status=%s", self.source_key, code)
-            return self._unverified_offer(
-                search_url, f"Erişim engeli veya HTTP hatası (HTTP {code})."
-            )
+            if code in {401, 403, 406, 451, 503}:
+                return self._unverified_offer(f"WAF / Erişim engeli (HTTP {code}).")
+            if code == 429:
+                return self._unverified_offer("Hız sınırı engeli (HTTP 429).")
+            return self._unverified_offer(f"Erişim engeli veya HTTP hatası (HTTP {code}).")
+        except httpx.ConnectError:
+            logger.warning("Bağlantı hatası: source=%s", self.source_key)
+            return self._unverified_offer("Bağlantı kurulamadı.")
+        except httpx.RequestError as exc:
+            logger.warning("İstek hatası: source=%s err=%s", self.source_key, exc.__class__.__name__)
+            return self._unverified_offer(f"Ağ hatası ({exc.__class__.__name__}).")
         except Exception as exc:
             logger.warning("Kaynak hatası: source=%s err=%s", self.source_key, exc.__class__.__name__)
-            return self._unverified_offer(
-                search_url, f"Fiyat doğrulanamadı ({exc.__class__.__name__})."
-            )
+            return self._unverified_offer(f"Fiyat doğrulanamadı ({exc.__class__.__name__}).")
 
     def metadata(self) -> Dict[str, str]:
         return {

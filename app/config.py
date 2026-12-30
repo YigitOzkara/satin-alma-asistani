@@ -33,23 +33,33 @@ class Settings(BaseModel):
         default_factory=lambda: _parse_bool(os.getenv("DEMO_MODE"), True)
     )
     request_timeout_seconds: float = Field(
-        default_factory=lambda: max(
-            1.0, float(os.getenv("REQUEST_TIMEOUT_SECONDS", "10.0"))
+        default_factory=lambda: min(
+            15.0, max(1.0, float(os.getenv("REQUEST_TIMEOUT_SECONDS", "6.0")))
         )
     )
     rate_limit_per_source_rps: float = Field(
-        default_factory=lambda: max(
-            0.1, float(os.getenv("RATE_LIMIT_PER_SOURCE_RPS", "1.0"))
+        default_factory=lambda: min(
+            5.0, max(0.2, float(os.getenv("RATE_LIMIT_PER_SOURCE_RPS", "1.0")))
         )
     )
     max_concurrent_requests: int = Field(
-        default_factory=lambda: max(
-            1, int(os.getenv("MAX_CONCURRENT_REQUESTS", "5"))
+        default_factory=lambda: min(
+            5, max(1, int(os.getenv("MAX_CONCURRENT_REQUESTS", "3")))
         )
     )
     cache_ttl_seconds: int = Field(
         default_factory=lambda: max(
             0, int(os.getenv("CACHE_TTL_SECONDS", "3600"))
+        )
+    )
+    negative_cache_ttl_seconds: int = Field(
+        default_factory=lambda: max(
+            0, int(os.getenv("NEGATIVE_CACHE_TTL_SECONDS", "300"))
+        )
+    )
+    max_response_bytes: int = Field(
+        default_factory=lambda: max(
+            65536, int(os.getenv("MAX_RESPONSE_BYTES", "1500000"))
         )
     )
     max_upload_mb: int = Field(

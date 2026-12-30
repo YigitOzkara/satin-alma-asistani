@@ -4,7 +4,18 @@ from __future__ import annotations
 
 import hashlib
 
-from app.connectors.base import BaseConnector, match_demo_product, utc_now_iso
+from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
+
+from app.connectors.base import (
+    BaseConnector,
+    _parse_price_text,
+    extract_product_from_jsonld,
+    match_demo_product,
+    utc_now_iso,
+)
 from app.models import MaterialItem, OfferResult, PriceStatus
 
 
@@ -17,6 +28,33 @@ class KoctasConnector(BaseConnector):
     title_selectors = (".product-item__name", "h3.product-name", "a.product-title")
     price_selectors = (".product-item__price", ".price-sales", ".product-price")
     link_selectors = (".product-item a[href]", "a.product-title[href]")
+
+    def _extract_best_product(self, html: str, item: MaterialItem) -> Optional[Dict[str, Any]]:
+        jsonld = extract_product_from_jsonld(html, self.base_url)
+        if jsonld:
+            return jsonld
+
+        soup = BeautifulSoup(html, "html.parser")
+        candidates: List[Dict[str, Any]] = []
+        for card in soup.select(".product-item, .product-list-item")[:15]:
+            title_el = card.select_one(".product-item__name, h3.product-name, a.product-title")
+            price_el = card.select_one(".product-item__price, .price-sales, .product-price")
+            link_el = card.select_one("a[href]")
+            if not title_el or not price_el or not link_el or not link_el.get("href"):
+                continue
+            price = _parse_price_text(price_el.get_text(" ", strip=True))
+            if not price:
+                continue
+            candidates.append(
+                {
+                    "title": title_el.get_text(" ", strip=True),
+                    "price": price,
+                    "url": urljoin(self.base_url, str(link_el["href"])),
+                }
+            )
+        return self._pick_best_candidate(candidates, item) or self._parse_html_selectors(
+            html, self.base_url
+        )
 
     def _demo_search(self, item: MaterialItem) -> OfferResult:
         title, price, offer_unit, pack_size = match_demo_product(

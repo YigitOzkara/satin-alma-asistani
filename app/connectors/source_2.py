@@ -4,7 +4,18 @@ from __future__ import annotations
 
 import hashlib
 
-from app.connectors.base import BaseConnector, match_demo_product, utc_now_iso
+from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
+
+from app.connectors.base import (
+    BaseConnector,
+    _parse_price_text,
+    extract_product_from_jsonld,
+    match_demo_product,
+    utc_now_iso,
+)
 from app.models import MaterialItem, OfferResult, PriceStatus
 
 
@@ -14,9 +25,43 @@ class BauhausConnector(BaseConnector):
     base_url = "https://www.bauhaus.com.tr"
     search_url_template = "https://www.bauhaus.com.tr/search?q={q}"
     category_note = "Teknik yapı malzemeleri, yalıtım, profesyonel el aletleri ve elektrik."
-    title_selectors = (".product-title", ".product-card__title", "h3")
-    price_selectors = (".product-price", ".price__current", ".price")
-    link_selectors = (".product-card a[href]", ".product-title a[href]")
+    title_selectors = (".prodName", ".product-title", ".product-card__title")
+    price_selectors = (".priceBox .price", ".product-price", ".price__current")
+    link_selectors = ("a[href] .prodDetail", ".product-card a[href]", ".product-title a[href]")
+
+    def _extract_best_product(self, html: str, item: MaterialItem) -> Optional[Dict[str, Any]]:
+        jsonld = extract_product_from_jsonld(html, self.base_url)
+        if jsonld and jsonld.get("url"):
+            return jsonld
+
+        soup = BeautifulSoup(html, "html.parser")
+        candidates: List[Dict[str, Any]] = []
+        # Gerçek Bauhaus arama kartı yapısı: <a href="/urun-slug"><div class="prodDetail">...
+        for detail in soup.select(".prodDetail")[:15]:
+            anchor = detail.find_parent("a", href=True)
+            if not anchor:
+                continue
+            name_el = detail.select_one(".prodName")
+            price_el = detail.select_one(".priceBox .price, .price")
+            if not name_el or not price_el:
+                continue
+            title = name_el.get_text(" ", strip=True)
+            brand_el = detail.select_one(".subInfo")
+            if brand_el:
+                brand = brand_el.get_text(" ", strip=True)
+                if brand and brand.lower() not in title.lower():
+                    title = f"{brand} {title}"
+            price = _parse_price_text(price_el.get_text(" ", strip=True))
+            if not title or not price:
+                continue
+            candidates.append(
+                {
+                    "title": title,
+                    "price": price,
+                    "url": urljoin(self.base_url, str(anchor["href"])),
+                }
+            )
+        return self._pick_best_candidate(candidates, item)
 
     def _demo_search(self, item: MaterialItem) -> OfferResult:
         title, price, offer_unit, pack_size = match_demo_product(

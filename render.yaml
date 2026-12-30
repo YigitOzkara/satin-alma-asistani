@@ -11,5 +11,13 @@ services:
         value: "true"
       - key: DB_PATH
         value: /tmp/app.db
+      - key: REQUEST_TIMEOUT_SECONDS
+        value: "6.0"
+      - key: MAX_CONCURRENT_REQUESTS
+        value: "3"
+      - key: CACHE_TTL_SECONDS
+        value: "3600"
+      - key: NEGATIVE_CACHE_TTL_SECONDS
+        value: "300"
       - key: PYTHON_VERSION
         value: "3.12.6"

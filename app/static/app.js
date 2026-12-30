@@ -159,6 +159,27 @@
     return items;
   }
 
+  function reasonTagFromNotes(notes) {
+    if (!notes) return "";
+    const low = String(notes).toLowerCase();
+    if (low.includes("waf") || low.includes("403") || low.includes("bot") || low.includes("erişim engeli")) {
+      return "WAF / Erişim Engeli";
+    }
+    if (low.includes("429") || low.includes("hız sınırı")) {
+      return "Hız Sınırı (429)";
+    }
+    if (low.includes("zaman aşımı") || low.includes("timeout")) {
+      return "Zaman Aşımı";
+    }
+    if (low.includes("bağlantı")) {
+      return "Bağlantı Hatası";
+    }
+    if (low.includes("boş sonuç") || low.includes("seçici") || low.includes("ürün bağlantısı")) {
+      return "Sonuç / Seçici Yok";
+    }
+    return "Doğrulama Yok";
+  }
+
   function statusBadgeHtml(offer) {
     let cls = "badge-unverified";
     if (offer.status === "Fiyat doğrulandı") cls = "badge-verified";
@@ -166,6 +187,12 @@
     else if (offer.status === "Birim uyarısı") cls = "badge-warning";
 
     let html = `<span class="badge ${cls}">${escapeHtml(offer.status)}</span>`;
+    if (offer.status === "Fiyat doğrulanamadı") {
+      const rTag = reasonTagFromNotes(offer.notes);
+      if (rTag) {
+        html += `<span class="badge badge-reason">${escapeHtml(rTag)}</span>`;
+      }
+    }
     if (offer.is_cheapest_winner) {
       html += `<span class="badge badge-winner">En Ucuz Kazanan</span>`;
     }
@@ -204,6 +231,14 @@
           )})</span>`
         : `<span class="no-winner-pill">Otomatik kazanan yok (URL/tarih/birim kontrolü)</span>`;
 
+      const unverifiedCount = (ic.offers || []).filter(
+        (o) => o.status === "Fiyat doğrulanamadı"
+      ).length;
+      const unverifiedBadge =
+        unverifiedCount > 0
+          ? `<span class="badge badge-unverified-count">${unverifiedCount} doğrulanamadı</span>`
+          : "";
+
       const rowsHtml = (ic.offers || [])
         .map((o) => {
           let rowCls = "";
@@ -218,11 +253,7 @@
                 )}</strong>`
               : `<span class="muted">-</span>`;
 
-          const isDemoLink =
-            !o.is_manual &&
-            (job.demo_mode ||
-              (o.source_url && o.source_url.includes("/demo-")) ||
-              (o.notes && o.notes.includes("DEMO_MODE")));
+          const isDemoLink = Boolean(job.demo_mode) && !o.is_manual;
           const urlHtml = o.source_url
             ? `<a href="${escapeHtml(o.source_url)}" target="_blank" rel="noopener noreferrer">Ürün Linki ↗</a>${
                 isDemoLink
@@ -240,11 +271,18 @@
           `;
 
           const noteLine = o.unit_warning_reason || o.notes || "";
-          const actionHtml = o.is_manual
-            ? `<button type="button" class="btn btn-danger-outline btn-del-rfq" data-offer-id="${escapeHtml(
-                o.offer_id
-              )}">Sil</button>`
-            : "";
+          let actionHtml = "";
+          if (o.is_manual) {
+            actionHtml = `<button type="button" class="btn btn-danger-outline btn-del-rfq" data-offer-id="${escapeHtml(
+              o.offer_id
+            )}">Sil</button>`;
+          } else if (o.status === "Fiyat doğrulanamadı") {
+            actionHtml = `<button type="button" class="btn btn-quick-rfq" data-item-id="${escapeHtml(
+              item.item_id
+            )}" data-item-name="${escapeHtml(item.raw_name)}" data-item-unit="${escapeHtml(
+              item.unit
+            )}">+ Manuel Teklif Gir</button>`;
+          }
 
           return `
             <tr class="${rowCls}">
@@ -278,6 +316,7 @@
           </div>
           <div class="item-header-right">
             ${winnerSummary}
+            ${unverifiedBadge}
             <button type="button" class="btn btn-outline btn-sm btn-open-rfq" data-item-id="${escapeHtml(
               item.item_id
             )}" data-item-name="${escapeHtml(item.raw_name)}" data-item-unit="${escapeHtml(item.unit)}">
@@ -306,6 +345,13 @@
       card.querySelector(".btn-open-rfq").addEventListener("click", (e) => {
         const btn = e.currentTarget;
         openRfqModal(btn.dataset.itemId, btn.dataset.itemName, btn.dataset.itemUnit);
+      });
+
+      card.querySelectorAll(".btn-quick-rfq").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          const b = e.currentTarget;
+          openRfqModal(b.dataset.itemId, b.dataset.itemName, b.dataset.itemUnit);
+        });
       });
 
       card.querySelectorAll(".btn-del-rfq").forEach((btn) => {
@@ -438,6 +484,7 @@
     el("rfqUrl").value = "";
     el("rfqNotes").value = "";
     el("rfqModal").classList.remove("hidden");
+    setTimeout(() => el("rfqSupplier").focus(), 50);
   }
 
   function closeRfqModal() {

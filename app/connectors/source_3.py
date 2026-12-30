@@ -4,7 +4,18 @@ from __future__ import annotations
 
 import hashlib
 
-from app.connectors.base import BaseConnector, match_demo_product, utc_now_iso
+from typing import Any, Dict, List, Optional
+from urllib.parse import urljoin
+
+from bs4 import BeautifulSoup
+
+from app.connectors.base import (
+    BaseConnector,
+    _parse_price_text,
+    extract_product_from_jsonld,
+    match_demo_product,
+    utc_now_iso,
+)
 from app.core.normalizer import fold_tr
 from app.models import MaterialItem, OfferResult, PriceStatus
 
@@ -13,11 +24,44 @@ class TekzenConnector(BaseConnector):
     source_key = "tekzen"
     source_name = "Tekzen"
     base_url = "https://www.tekzen.com.tr"
-    search_url_template = "https://www.tekzen.com.tr/arama?q={q}"
+    # Ticimax tabanlı gerçek arama uç noktası
+    search_url_template = "https://www.tekzen.com.tr/Arama?1&kelime={q}"
     category_note = "Yerli yapı market zinciri; genel inşaat, tesisat ve dekorasyon."
-    title_selectors = (".product-name", ".prd-title", "h3.title")
-    price_selectors = (".product-price", ".prd-price", ".price")
-    link_selectors = (".product-item a[href]", ".prd-link[href]")
+    title_selectors = (".productName a", ".product-name", ".prd-title")
+    price_selectors = (".discountPriceSpan", ".currentPrice", ".product-price")
+    link_selectors = (".productName a[href]", ".productImage a[href]", ".productItem a[href]")
+
+    def _extract_best_product(self, html: str, item: MaterialItem) -> Optional[Dict[str, Any]]:
+        jsonld = extract_product_from_jsonld(html, self.base_url)
+        if jsonld and jsonld.get("url"):
+            return jsonld
+
+        soup = BeautifulSoup(html, "html.parser")
+        candidates: List[Dict[str, Any]] = []
+        # Gerçek Tekzen (Ticimax) kart yapısı: <div class="productItem">...
+        for card in soup.select(".productItem")[:15]:
+            link_el = card.select_one(".productName a[href], .productImage a[href], a[href]")
+            price_el = card.select_one(".discountPriceSpan, .currentPrice, .productPrice .price")
+            if not link_el or not price_el or not link_el.get("href"):
+                continue
+            name_el = card.select_one(".productName a, .productName")
+            title = name_el.get_text(" ", strip=True) if name_el else ""
+            brand_el = card.select_one(".productMarka")
+            if brand_el:
+                brand = brand_el.get_text(" ", strip=True)
+                if brand and brand.lower() not in title.lower():
+                    title = f"{brand} {title}"
+            price = _parse_price_text(price_el.get_text(" ", strip=True))
+            if not title or not price:
+                continue
+            candidates.append(
+                {
+                    "title": title,
+                    "price": price,
+                    "url": urljoin(self.base_url, str(link_el["href"])),
+                }
+            )
+        return self._pick_best_candidate(candidates, item)
 
     def _demo_search(self, item: MaterialItem) -> OfferResult:
         title, price, offer_unit, pack_size = match_demo_product(

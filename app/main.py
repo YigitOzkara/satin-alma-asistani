@@ -155,6 +155,9 @@ async def health():
         "app_name": settings.app_name,
         "demo_mode": settings.demo_mode,
         "cache_ttl_seconds": settings.cache_ttl_seconds,
+        "negative_cache_ttl_seconds": settings.negative_cache_ttl_seconds,
+        "request_timeout_seconds": settings.request_timeout_seconds,
+        "max_concurrent_requests": settings.max_concurrent_requests,
         "max_upload_mb": settings.max_upload_mb,
         "sources": [s["source_key"] for s in get_connector_metadata()],
     }
@@ -268,9 +271,24 @@ async def compare_job(job_id: str, payload: Optional[CompareRequest] = None):
         async with semaphore:
             offer = await connector.search(item, demo_mode=settings.demo_mode)
 
-        # Doğrulanamayan canlı sonuçları çok kısa tut veya önbelleğe alma
-        if req.use_cache and settings.cache_ttl_seconds > 0 and offer.status != PriceStatus.UNVERIFIED.value:
-            db.set_cached_offer(connector.source_key, cache_key_query, offer)
+        if req.use_cache:
+            if offer.status != PriceStatus.UNVERIFIED.value and settings.cache_ttl_seconds > 0:
+                db.set_cached_offer(
+                    connector.source_key,
+                    cache_key_query,
+                    offer,
+                    ttl_seconds=settings.cache_ttl_seconds,
+                )
+            elif (
+                offer.status == PriceStatus.UNVERIFIED.value
+                and settings.negative_cache_ttl_seconds > 0
+            ):
+                db.set_cached_offer(
+                    connector.source_key,
+                    cache_key_query,
+                    offer,
+                    ttl_seconds=settings.negative_cache_ttl_seconds,
+                )
         return offer
 
     # Tüm mevcut manuel teklifleri koru
