@@ -8,7 +8,7 @@ services:
     healthCheckPath: /api/health
     envVars:
       - key: DEMO_MODE
-        value: "true"
+        value: "false"
       - key: DB_PATH
         value: /tmp/app.db
       - key: REQUEST_TIMEOUT_SECONDS
