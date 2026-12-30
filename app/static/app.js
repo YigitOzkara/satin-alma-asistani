@@ -1,5 +1,6 @@
 (() => {
   let currentJob = null;
+  let editingOfferId = null;
 
   const el = (id) => document.getElementById(id);
 
@@ -23,17 +24,31 @@
     );
   }
 
-  function formatTimestamp(iso) {
-    if (!iso) return "-";
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return iso;
-    return d.toLocaleString("tr-TR", {
-      day: "2-digit",
-      month: "2-digit",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+  function formatMoney(val, currency) {
+    if (val === null || val === undefined || isNaN(val)) return "-";
+    const sym = currency === "USD" ? "$" : currency === "EUR" ? "€" : "TL";
+    return (
+      Number(val).toLocaleString("tr-TR", {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2,
+      }) +
+      " " +
+      sym
+    );
+  }
+
+  function shippingBadgeHtml(o) {
+    if (o.shipping_type === "dahil") {
+      return `<span class="badge badge-verified">Dahil</span>`;
+    }
+    if (o.shipping_type === "haric") {
+      const extra =
+        o.shipping_cost && o.shipping_cost > 0
+          ? ` (+${formatTL(o.shipping_cost)})`
+          : " (tutar yok)";
+      return `<span class="badge badge-warning">Hariç${escapeHtml(extra)}</span>`;
+    }
+    return `<span class="muted">Belirtilmedi</span>`;
   }
 
   function showToast(msg, type = "info") {
@@ -45,7 +60,7 @@
     area.appendChild(div);
     setTimeout(() => {
       if (div.parentNode === area) div.remove();
-    }, 6000);
+    }, 5500);
   }
 
   function updateStepper(status) {
@@ -75,9 +90,7 @@
       });
       if (currentJob) sel.value = currentJob.job_id;
       else if (prev) sel.value = prev;
-    } catch (e) {
-      // sessiz geç
-    }
+    } catch (e) {}
   }
 
   function renderWarnings(warnings) {
@@ -97,7 +110,7 @@
   function createPreviewRow(item, rowNum) {
     const tr = document.createElement("tr");
     tr.dataset.itemId = item.item_id || "";
-    const units = ["adet", "kg", "m2", "paket", "torba", "kutu", "kova", "rulo"];
+    const units = ["adet", "kg", "ton", "m2", "paket", "torba", "kutu", "kova", "rulo"];
     const currentUnit = (item.unit || "adet").trim();
     const unitOptions = units.includes(currentUnit.toLowerCase())
       ? units
@@ -159,53 +172,23 @@
     return items;
   }
 
-  function reasonTagFromNotes(notes) {
-    if (!notes) return "";
-    const low = String(notes).toLowerCase();
-    if (low.includes("aksesuar") || low.includes("yan ürün") || low.includes("ana ürün kelimesi")) {
-      return "Eşleşme Reddedildi";
+  function rfqStateBadge(state) {
+    if (state === "Karşılaştırıldı") {
+      return `<span class="badge badge-state-compared">Karşılaştırıldı</span>`;
     }
-    if (low.includes("waf") || low.includes("403") || low.includes("bot") || low.includes("erişim engeli")) {
-      return "WAF / Erişim Engeli";
+    if (state === "Teklif Alındı") {
+      return `<span class="badge badge-state-received">Teklif Alındı</span>`;
     }
-    if (low.includes("429") || low.includes("hız sınırı")) {
-      return "Hız Sınırı (429)";
-    }
-    if (low.includes("zaman aşımı") || low.includes("timeout")) {
-      return "Zaman Aşımı";
-    }
-    if (low.includes("bağlantı")) {
-      return "Bağlantı Hatası";
-    }
-    if (low.includes("boş sonuç") || low.includes("seçici") || low.includes("ürün bağlantısı")) {
-      return "Sonuç / Seçici Yok";
-    }
-    return "Doğrulama Yok";
-  }
-
-  function statusBadgeHtml(offer) {
-    let cls = "badge-unverified";
-    if (offer.status === "Fiyat doğrulandı") cls = "badge-verified";
-    else if (offer.status === "Manuel Teklif") cls = "badge-manual";
-    else if (offer.status === "Birim uyarısı") cls = "badge-warning";
-
-    let html = `<span class="badge ${cls}">${escapeHtml(offer.status)}</span>`;
-    if (offer.status === "Fiyat doğrulanamadı") {
-      const rTag = reasonTagFromNotes(offer.notes);
-      if (rTag) {
-        html += `<span class="badge badge-reason">${escapeHtml(rTag)}</span>`;
-      }
-    }
-    if (offer.is_cheapest_winner) {
-      html += `<span class="badge badge-winner">En Ucuz Kazanan</span>`;
-    }
-    return html;
+    return `<span class="badge badge-state-waiting">Teklif Bekleniyor</span>`;
   }
 
   function renderSourceHealth(healthList) {
     const bar = el("sourceHealthBar");
     if (!bar) return;
-    if (!healthList || !healthList.length) {
+    const anyChecked = (healthList || []).some(
+      (s) => s.state === "ACTIVE_DATA" || s.state === "BLOCKED"
+    );
+    if (!anyChecked) {
       bar.classList.add("hidden");
       bar.innerHTML = "";
       return;
@@ -231,13 +214,12 @@
         )}:</strong> ${escapeHtml(s.label)}</span>`;
       })
       .join("");
-    bar.innerHTML = `<span class="health-bar-title">Kaynak Durumu:</span>${pills}`;
+    bar.innerHTML = `<span class="health-bar-title">Referans Kaynaklar:</span>${pills}`;
   }
 
   function renderResults(job) {
     const sec = el("resultsSection");
-    const hasOffers = (job.items || []).some((ic) => (ic.offers || []).length > 0);
-    if (!hasOffers) {
+    if (!job.items || !job.items.length) {
       sec.classList.add("hidden");
       return;
     }
@@ -245,17 +227,12 @@
 
     renderSourceHealth(job.source_health || []);
 
-    const cta = el("allUnverifiedCta");
-    if (cta) {
-      if (job.all_auto_unverified) cta.classList.remove("hidden");
-      else cta.classList.add("hidden");
-    }
-
     const k = job.kpis || {};
     el("kpiTotalItems").textContent = k.total_items ?? 0;
-    el("kpiWinnerItems").textContent = k.winner_items ?? 0;
+    el("kpiWaitingItems").textContent = k.waiting_items ?? 0;
+    el("kpiQuotedCompared").textContent =
+      (k.quoted_items ?? 0) + (k.compared_items ?? 0);
     el("kpiGrandTotal").textContent = formatTL(k.estimated_grand_total ?? 0);
-    el("kpiWarnItems").textContent = k.warning_or_unverified_items ?? 0;
 
     const list = el("comparisonList");
     list.innerHTML = "";
@@ -266,141 +243,208 @@
       const card = document.createElement("div");
       card.className = "item-card";
 
+      const visibleOffers = (ic.offers || []).filter(
+        (o) => o.status !== "Fiyat doğrulanamadı"
+      );
+      const hiddenUnverifiedCount = (ic.offers || []).length - visibleOffers.length;
+
       const winnerSummary = winner
-        ? `<span class="winner-pill">En Uygun: ${escapeHtml(winner.source_name)} • ${formatTL(
+        ? `<span class="winner-pill">${
+            winner.is_selected ? "Seçilen" : "En Uygun"
+          }: ${escapeHtml(winner.supplier_name || winner.source_name)} • ${formatTL(
             winner.normalized_unit_price
-          )}/${escapeHtml(winner.normalized_unit || item.unit)} (Tah. ${formatTL(
+          )}/${escapeHtml(winner.normalized_unit || item.unit)} • Toplam: ${formatTL(
             ic.estimated_line_total
-          )})</span>`
-        : `<span class="no-winner-pill">Otomatik kazanan yok (URL/tarih/birim kontrolü)</span>`;
+          )}</span>`
+        : "";
 
-      const unverifiedCount = (ic.offers || []).filter(
-        (o) => o.status === "Fiyat doğrulanamadı"
-      ).length;
-      const unverifiedBadge =
-        unverifiedCount > 0
-          ? `<span class="badge badge-unverified-count">${unverifiedCount} doğrulanamadı</span>`
+      const rowsHtml = visibleOffers.length
+        ? visibleOffers
+            .map((o) => {
+              let rowCls = "";
+              if (o.is_selected || o.is_cheapest_winner) rowCls = "winner-row";
+              else if (o.status === "Birim uyarısı") rowCls = "warn-row";
+
+              const normText =
+                o.normalized_unit_price !== null && o.normalized_unit_price !== undefined
+                  ? `<strong>${formatTL(o.normalized_unit_price)}/${escapeHtml(
+                      o.normalized_unit || item.unit
+                    )}</strong>`
+                  : `<span class="muted">-</span>`;
+
+              const totText =
+                o.estimated_total_try !== null && o.estimated_total_try !== undefined
+                  ? `<strong>${formatTL(o.estimated_total_try)}</strong>`
+                  : `<span class="muted">-</span>`;
+
+              const fxLine =
+                o.currency && o.currency !== "TRY"
+                  ? `<div class="muted" style="font-size:0.72rem">Kur: ${escapeHtml(o.fx_rate)} TL</div>`
+                  : "";
+
+              const termsParts = [];
+              if (o.payment_terms) termsParts.push(`Vade: ${escapeHtml(o.payment_terms)}`);
+              if (o.delivery_time) termsParts.push(`Teslim: ${escapeHtml(o.delivery_time)}`);
+              if (o.valid_until) termsParts.push(`Geç.: ${escapeHtml(o.valid_until)}`);
+              const termsHtml = termsParts.length
+                ? termsParts.map((t) => `<div>${t}</div>`).join("")
+                : `<span class="muted">-</span>`;
+
+              const isDemoLink = Boolean(job.demo_mode) && !o.is_manual;
+              const linkHtml = o.source_url
+                ? `<a href="${escapeHtml(o.source_url)}" target="_blank" rel="noopener noreferrer">Link ↗</a>${
+                    isDemoLink ? ' <span class="badge-demo-link">(Demo)</span>' : ""
+                  }`
+                : "";
+
+              let statusBadge = "";
+              if (o.is_selected) {
+                statusBadge = `<span class="badge badge-winner">Seçilen Teklif</span>`;
+              } else if (o.is_cheapest_winner) {
+                statusBadge = `<span class="badge badge-winner">En Uygun</span>`;
+              } else if (o.status === "Birim uyarısı") {
+                statusBadge = `<span class="badge badge-warning">Birim Uyarısı</span>`;
+              } else if (o.is_manual) {
+                statusBadge = `<span class="badge badge-manual">Tedarikçi RFQ</span>`;
+              } else {
+                statusBadge = `<span class="badge badge-verified">Web Referans</span>`;
+              }
+
+              const noteText = o.unit_warning_reason || o.notes || "";
+              const canSelect =
+                !o.unit_warning &&
+                o.normalized_unit_price !== null &&
+                o.status !== "Fiyat doğrulanamadı";
+
+              const actions = [];
+              if (canSelect) {
+                actions.push(
+                  `<button type="button" class="btn ${
+                    o.is_selected ? "btn-secondary" : "btn-outline"
+                  } btn-xs btn-select-offer" data-offer-id="${escapeHtml(o.offer_id)}">${
+                    o.is_selected ? "Seçili" : "Seç"
+                  }</button>`
+                );
+              }
+              if (o.is_manual) {
+                actions.push(
+                  `<button type="button" class="btn btn-outline btn-xs btn-edit-rfq" data-offer-id="${escapeHtml(
+                    o.offer_id
+                  )}">Düzenle</button>`
+                );
+                actions.push(
+                  `<button type="button" class="btn btn-danger-outline btn-del-rfq" data-offer-id="${escapeHtml(
+                    o.offer_id
+                  )}">Sil</button>`
+                );
+              }
+
+              return `
+                <tr class="${rowCls}">
+                  <td>
+                    <strong>${escapeHtml(o.supplier_name || o.source_name)}</strong>
+                    <div class="muted" style="font-size:0.75rem">${
+                      o.is_manual ? "Tedarikçi Teklifi (RFQ)" : escapeHtml(o.product_title)
+                    }</div>
+                    ${linkHtml ? `<div>${linkHtml}</div>` : ""}
+                  </td>
+                  <td>
+                    ${formatMoney(o.raw_price, o.currency)}
+                    <div class="muted" style="font-size:0.74rem">${escapeHtml(o.offer_unit || "")}${
+                o.pack_size && o.pack_size !== 1 ? ` (${o.pack_size})` : ""
+              }</div>
+                    ${fxLine}
+                  </td>
+                  <td>${normText}</td>
+                  <td>${shippingBadgeHtml(o)}</td>
+                  <td>${totText}</td>
+                  <td style="font-size:0.78rem">${termsHtml}</td>
+                  <td>
+                    ${statusBadge}
+                    ${
+                      noteText
+                        ? `<div class="muted" style="font-size:0.74rem; margin-top:3px;">${escapeHtml(
+                            noteText
+                          )}</div>`
+                        : ""
+                    }
+                  </td>
+                  <td class="action-cell">${actions.join(" ")}</td>
+                </tr>
+              `;
+            })
+            .join("")
+        : `<tr class="empty-quote-row">
+            <td colspan="8">
+              Henüz teklif girilmedi — <strong>Teklif Bekleniyor</strong>.
+              <button type="button" class="btn btn-quick-rfq" style="margin-left:10px" data-item-id="${escapeHtml(
+                item.item_id
+              )}">+ İlk Tedarikçi Teklifini Gir</button>
+            </td>
+          </tr>`;
+
+      const hiddenFoot =
+        hiddenUnverifiedCount > 0
+          ? `<div class="unverified-footnote">Opsiyonel web referans kontrolünde ${hiddenUnverifiedCount} kaynakta uygun eşleşme/erişim bulunamadı (kalem gürültüsünü önlemek için gizlendi).</div>`
           : "";
-
-      const rowsHtml = (ic.offers || [])
-        .map((o) => {
-          let rowCls = "";
-          if (o.is_cheapest_winner) rowCls = "winner-row";
-          else if (o.status === "Birim uyarısı") rowCls = "warn-row";
-          else if (o.status === "Fiyat doğrulanamadı") rowCls = "unverified-row";
-
-          const normText =
-            o.normalized_unit_price !== null && o.normalized_unit_price !== undefined
-              ? `<strong>${formatTL(o.normalized_unit_price)}/${escapeHtml(
-                  o.normalized_unit || item.unit
-                )}</strong>`
-              : `<span class="muted">-</span>`;
-
-          const isDemoLink = Boolean(job.demo_mode) && !o.is_manual;
-          const urlHtml = o.source_url
-            ? `<a href="${escapeHtml(o.source_url)}" target="_blank" rel="noopener noreferrer">Ürün Linki ↗</a>${
-                isDemoLink
-                  ? ' <span class="badge-demo-link" title="Örnek/demo bağlantı">(Demo)</span>'
-                  : ""
-              }`
-            : `<span class="muted">URL yok</span>`;
-
-          const confPct = Math.round((o.confidence_score || 0) * 100);
-          const confHtml = `
-            <div class="conf-bar" title="Eşleşme Güven Skoru">
-              <div class="conf-track"><div class="conf-fill" style="width:${confPct}%"></div></div>
-              <span>${confPct}%</span>
-            </div>
-          `;
-
-          const noteLine = o.unit_warning_reason || o.notes || "";
-          let actionHtml = "";
-          if (o.is_manual) {
-            actionHtml = `<button type="button" class="btn btn-danger-outline btn-del-rfq" data-offer-id="${escapeHtml(
-              o.offer_id
-            )}">Sil</button>`;
-          } else if (o.status === "Fiyat doğrulanamadı") {
-            actionHtml = `<button type="button" class="btn btn-quick-rfq" data-item-id="${escapeHtml(
-              item.item_id
-            )}" data-item-name="${escapeHtml(item.raw_name)}" data-item-unit="${escapeHtml(
-              item.unit
-            )}">+ Manuel Teklif Gir</button>`;
-          }
-
-          return `
-            <tr class="${rowCls}">
-              <td>
-                <strong>${escapeHtml(o.source_name)}</strong>
-                <div class="muted">${escapeHtml(o.product_title || "-")}</div>
-                ${noteLine ? `<div class="muted" style="font-size:0.75rem">${escapeHtml(noteLine)}</div>` : ""}
-              </td>
-              <td>${o.raw_price !== null ? formatTL(o.raw_price) : "-"}<div class="muted">${escapeHtml(
-                o.offer_unit || ""
-              )}${o.pack_size && o.pack_size !== 1 ? ` (${o.pack_size})` : ""}</div></td>
-              <td>${normText}</td>
-              <td>${confHtml}</td>
-              <td>${statusBadgeHtml(o)}</td>
-              <td>${urlHtml}<div class="muted" style="font-size:0.72rem">${formatTimestamp(
-                o.fetched_at
-              )}</div></td>
-              <td>${actionHtml}</td>
-            </tr>
-          `;
-        })
-        .join("");
 
       card.innerHTML = `
         <div class="item-card-header">
           <div class="item-title-block">
-            <h3>${item.row_index}. ${escapeHtml(item.raw_name)}</h3>
+            <div class="item-title-row">
+              <h3>${item.row_index}. ${escapeHtml(item.raw_name)}</h3>
+              ${rfqStateBadge(ic.rfq_state)}
+            </div>
             <span class="muted">${escapeHtml(item.brand_spec || "Genel özellik")} • Talep: <strong>${escapeHtml(
               item.quantity
             )} ${escapeHtml(item.unit)}</strong>${item.notes ? " • " + escapeHtml(item.notes) : ""}</span>
           </div>
           <div class="item-header-right">
             ${winnerSummary}
-            ${unverifiedBadge}
             <button type="button" class="btn btn-outline btn-sm btn-open-rfq" data-item-id="${escapeHtml(
               item.item_id
-            )}" data-item-name="${escapeHtml(item.raw_name)}" data-item-unit="${escapeHtml(item.unit)}">
-              + Manuel Teklif / RFQ
-            </button>
+            )}">+ Teklif Ekle</button>
           </div>
         </div>
         <div class="table-wrap">
           <table class="offers-table">
             <thead>
               <tr>
-                <th>Kaynak / Ürün</th>
-                <th>Ham Fiyat</th>
-                <th>Normalize Birim Fiyat</th>
-                <th>Güven Skoru</th>
-                <th>Durum</th>
-                <th>Bağlantı &amp; Tarih</th>
-                <th></th>
+                <th>Tedarikçi / Kaynak</th>
+                <th>Teklif Fiyatı</th>
+                <th>Normalize Birim</th>
+                <th>Nakliye</th>
+                <th>Toplam Maliyet</th>
+                <th>Vade / Teslim / Geç.</th>
+                <th>Durum &amp; Not</th>
+                <th>İşlem</th>
               </tr>
             </thead>
-            <tbody>${rowsHtml || `<tr><td colspan="7" class="muted">Teklif bulunamadı.</td></tr>`}</tbody>
+            <tbody>${rowsHtml}</tbody>
           </table>
         </div>
+        ${hiddenFoot}
       `;
 
-      card.querySelector(".btn-open-rfq").addEventListener("click", (e) => {
-        const btn = e.currentTarget;
-        openRfqModal(btn.dataset.itemId, btn.dataset.itemName, btn.dataset.itemUnit);
+      card.querySelectorAll(".btn-open-rfq, .btn-quick-rfq").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          openRfqModal({ itemId: btn.dataset.itemId });
+        });
       });
 
-      card.querySelectorAll(".btn-quick-rfq").forEach((btn) => {
-        btn.addEventListener("click", (e) => {
-          const b = e.currentTarget;
-          openRfqModal(b.dataset.itemId, b.dataset.itemName, b.dataset.itemUnit);
+      card.querySelectorAll(".btn-edit-rfq").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const offer = visibleOffers.find((x) => x.offer_id === btn.dataset.offerId);
+          if (offer) openRfqModal({ itemId: item.item_id, offer });
         });
+      });
+
+      card.querySelectorAll(".btn-select-offer").forEach((btn) => {
+        btn.addEventListener("click", () => toggleSelectOffer(btn.dataset.offerId));
       });
 
       card.querySelectorAll(".btn-del-rfq").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          await deleteManualRfq(btn.dataset.offerId);
-        });
+        btn.addEventListener("click", () => deleteManualRfq(btn.dataset.offerId));
       });
 
       list.appendChild(card);
@@ -413,7 +457,6 @@
     updateStepper(job.status);
     renderWarnings(job.warnings);
 
-    // Önizleme tablosunu doldur
     const previewSec = el("previewSection");
     const tbody = el("previewBody");
     previewSec.classList.remove("hidden");
@@ -424,6 +467,10 @@
 
     renderResults(job);
     refreshRecentJobs();
+
+    if (!el("rfqGeneratorBox").classList.contains("hidden")) {
+      loadRfqText();
+    }
   }
 
   async function uploadFile(file) {
@@ -438,14 +485,17 @@
         return;
       }
       renderJob(data);
-      showToast(`${data.kpis.total_items} kalem başarıyla okundu.`, "success");
+      showToast(
+        `${data.kpis.total_items} kalem okundu. RFQ talep listesi üretebilir veya teklif girebilirsiniz.`,
+        "success"
+      );
     } catch (e) {
       showToast("Sunucuya bağlanılamadı.", "error");
     }
   }
 
   async function loadSample() {
-    showToast("Örnek malzeme listesi yükleniyor...", "info");
+    showToast("Örnek keşif listesi yükleniyor...", "info");
     try {
       const res = await fetch("/api/load-sample", { method: "POST" });
       const data = await res.json();
@@ -475,22 +525,46 @@
     }
     if (!silent) {
       renderJob(data);
-      showToast("Kalem değişiklikleri kaydedildi.", "success");
+      showToast("Malzeme listesi kaydedildi.", "success");
     } else {
       currentJob = data;
     }
     return data;
   }
 
+  function buildRfqQueryParams(format) {
+    const p = new URLSearchParams();
+    p.set("format", format);
+    const sup = el("rfqGenSupplier").value.trim();
+    const loc = el("rfqGenLocation").value.trim();
+    const ddl = el("rfqGenDeadline").value.trim();
+    const note = el("rfqGenNote").value.trim();
+    if (sup) p.set("supplier", sup);
+    if (loc) p.set("delivery_location", loc);
+    if (ddl) p.set("deadline", ddl);
+    if (note) p.set("note", note);
+    return p.toString();
+  }
+
+  async function loadRfqText() {
+    if (!currentJob) return;
+    const res = await fetch(
+      `/api/jobs/${currentJob.job_id}/rfq-request?${buildRfqQueryParams("json")}`
+    );
+    if (!res.ok) return;
+    const data = await res.json();
+    el("rfqGenOutput").value = data.text || "";
+  }
+
   async function runCompare() {
     if (!currentJob) return;
     const btn = el("compareBtn");
     btn.disabled = true;
-    btn.textContent = "Fiyatlar Aranıyor...";
+    btn.textContent = "Referans Fiyatlar Aranıyor...";
     try {
       await saveItems(true);
       const selectedSources = Array.from(
-        document.querySelectorAll(".source-checkbox:checked")
+        document.querySelectorAll(".source-checkbox:checked:not(:disabled)")
       ).map((cb) => cb.value);
 
       const res = await fetch(`/api/jobs/${currentJob.job_id}/compare`, {
@@ -500,85 +574,179 @@
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(data.detail || "Karşılaştırma hatası.", "error");
+        showToast(data.detail || "Referans fiyat kontrolü başarısız.", "error");
         return;
       }
       renderJob(data);
-      showToast("Fiyat karşılaştırması tamamlandı.", "success");
+      showToast("Opsiyonel referans fiyat kontrolü tamamlandı.", "info");
     } catch (e) {
-      showToast("Karşılaştırma sırasında hata oluştu.", "error");
+      showToast("Referans fiyat kontrolünde hata oluştu.", "error");
     } finally {
       btn.disabled = false;
-      btn.textContent = "Fiyatları Ara ve Karşılaştır";
+      btn.textContent = "Referans Fiyatları Çek";
     }
   }
 
-  function openRfqModal(itemId, itemName, itemUnit) {
-    const sel = el("rfqItemSelect");
-    const items = (currentJob && currentJob.items) ? currentJob.items : [];
-    if (sel && items.length) {
-      sel.innerHTML = items
-        .map(
-          (ic) =>
-            `<option value="${escapeHtml(ic.item.item_id)}" data-name="${escapeHtml(
-              ic.item.raw_name
-            )}" data-unit="${escapeHtml(ic.item.unit)}">${ic.item.row_index}. ${escapeHtml(
-              ic.item.raw_name
-            )} (${escapeHtml(ic.item.unit)})</option>`
-        )
-        .join("");
-      sel.value = itemId || items[0].item.item_id;
-    }
-    const activeOpt = sel && sel.selectedOptions ? sel.selectedOptions[0] : null;
-    const finalId = itemId || (activeOpt ? activeOpt.value : "");
-    const finalName = itemName || (activeOpt ? activeOpt.dataset.name : "");
-    const finalUnit = itemUnit || (activeOpt ? activeOpt.dataset.unit : "adet");
+  function syncCurrencyFields() {
+    const isFx = el("rfqCurrency").value !== "TRY";
+    el("rfqFxWrap").classList.toggle("hidden", !isFx);
+    if (!isFx) el("rfqFxRate").value = "1";
+  }
 
-    el("rfqItemId").value = finalId;
-    el("rfqItemLabel").textContent = `Kalem: ${finalName} (Talep birimi: ${finalUnit})`;
-    el("rfqSupplier").value = "";
-    el("rfqPrice").value = "";
-    el("rfqUnit").value = ["adet", "kg", "m2", "paket", "torba", "kutu", "kova", "rulo"].includes(
-      finalUnit.toLowerCase()
-    )
-      ? finalUnit.toLowerCase()
-      : "adet";
-    el("rfqPackSize").value = "1";
-    el("rfqUrl").value = "";
-    el("rfqNotes").value = "";
+  function syncShippingFields() {
+    const isHaric = el("rfqShippingType").value === "haric";
+    el("rfqShipCostWrap").classList.toggle("hidden", !isHaric);
+    if (!isHaric) el("rfqShippingCost").value = "0";
+  }
+
+  function openRfqModal({ itemId = null, offer = null, keepSupplier = "" } = {}) {
+    if (!currentJob || !currentJob.items || !currentJob.items.length) return;
+    editingOfferId = offer ? offer.offer_id : null;
+
+    const sel = el("rfqItemSelect");
+    sel.innerHTML = currentJob.items
+      .map(
+        (ic) =>
+          `<option value="${escapeHtml(ic.item.item_id)}" data-name="${escapeHtml(
+            ic.item.raw_name
+          )}" data-unit="${escapeHtml(ic.item.unit)}">${ic.item.row_index}. ${escapeHtml(
+            ic.item.raw_name
+          )} (${escapeHtml(ic.item.quantity)} ${escapeHtml(ic.item.unit)})</option>`
+      )
+      .join("");
+    sel.value = itemId || currentJob.items[0].item.item_id;
+    sel.disabled = Boolean(offer);
+
+    const opt = sel.selectedOptions[0];
+    const u = opt ? opt.dataset.unit : "adet";
+    el("rfqItemId").value = sel.value;
+    el("rfqItemLabel").textContent = `Talep birimi: ${u}`;
+
+    if (offer) {
+      el("rfqModalTitle").textContent = "Tedarikçi Teklifini Düzenle";
+      el("rfqSubmitBtn").textContent = "Güncelle";
+      el("rfqNextWrap").classList.add("hidden");
+      el("rfqSupplier").value = offer.supplier_name || offer.source_name || "";
+      el("rfqPrice").value = offer.raw_price ?? "";
+      el("rfqCurrency").value = offer.currency || "TRY";
+      el("rfqFxRate").value = offer.fx_rate ?? 1;
+      el("rfqUnit").value = offer.offer_unit || u;
+      el("rfqPackSize").value = offer.pack_size ?? 1;
+      el("rfqShippingType").value = offer.shipping_type || "dahil";
+      el("rfqShippingCost").value = offer.shipping_cost ?? 0;
+      el("rfqPaymentTerms").value = offer.payment_terms || "";
+      el("rfqDeliveryTime").value = offer.delivery_time || "";
+      el("rfqValidUntil").value = offer.valid_until || "";
+      el("rfqUrl").value = offer.source_url || "";
+      el("rfqNotes").value = offer.notes || "";
+    } else {
+      el("rfqModalTitle").textContent = "Tedarikçi Teklifi Gir (RFQ)";
+      el("rfqSubmitBtn").textContent = "Teklifi Kaydet";
+      el("rfqNextWrap").classList.remove("hidden");
+      el("rfqSupplier").value = keepSupplier || "";
+      el("rfqPrice").value = "";
+      el("rfqCurrency").value = "TRY";
+      el("rfqFxRate").value = "1";
+      el("rfqUnit").value = [
+        "adet",
+        "kg",
+        "ton",
+        "m2",
+        "paket",
+        "torba",
+        "kutu",
+        "kova",
+        "rulo",
+      ].includes(u.toLowerCase())
+        ? u.toLowerCase()
+        : "adet";
+      el("rfqPackSize").value = "1";
+      el("rfqShippingType").value = "dahil";
+      el("rfqShippingCost").value = "0";
+      el("rfqPaymentTerms").value = "";
+      el("rfqDeliveryTime").value = "";
+      el("rfqValidUntil").value = "";
+      el("rfqUrl").value = "";
+      el("rfqNotes").value = "";
+    }
+
+    syncCurrencyFields();
+    syncShippingFields();
     el("rfqModal").classList.remove("hidden");
-    setTimeout(() => el("rfqSupplier").focus(), 50);
+    setTimeout(() => (keepSupplier ? el("rfqPrice").focus() : el("rfqSupplier").focus()), 50);
   }
 
   function closeRfqModal() {
+    editingOfferId = null;
     el("rfqModal").classList.add("hidden");
   }
 
   async function submitRfq(e) {
     e.preventDefault();
     if (!currentJob) return;
+    const itemId = el("rfqItemId").value;
+    const supplier = el("rfqSupplier").value.trim();
     const payload = {
-      item_id: el("rfqItemId").value,
-      supplier_name: el("rfqSupplier").value.trim(),
+      item_id: itemId,
+      supplier_name: supplier,
       raw_price: parseFloat(el("rfqPrice").value),
+      currency: el("rfqCurrency").value,
+      fx_rate: parseFloat(el("rfqFxRate").value) || 1.0,
       offer_unit: el("rfqUnit").value,
       pack_size: parseFloat(el("rfqPackSize").value) || 1.0,
+      shipping_type: el("rfqShippingType").value,
+      shipping_cost: parseFloat(el("rfqShippingCost").value) || 0.0,
+      payment_terms: el("rfqPaymentTerms").value.trim(),
+      delivery_time: el("rfqDeliveryTime").value.trim(),
+      valid_until: el("rfqValidUntil").value.trim(),
       source_url: el("rfqUrl").value.trim() || null,
       notes: el("rfqNotes").value.trim(),
     };
-    const res = await fetch(`/api/jobs/${currentJob.job_id}/manual-rfq`, {
-      method: "POST",
+
+    const isEdit = Boolean(editingOfferId);
+    const url = isEdit
+      ? `/api/jobs/${currentJob.job_id}/manual-rfq/${editingOfferId}`
+      : `/api/jobs/${currentJob.job_id}/manual-rfq`;
+    const res = await fetch(url, {
+      method: isEdit ? "PUT" : "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!res.ok) {
-      showToast(data.detail || "Manuel teklif eklenemedi.", "error");
+      showToast(data.detail || "Teklif kaydedilemedi.", "error");
       return;
     }
-    closeRfqModal();
+
+    const goNext = !isEdit && el("rfqContinueNext").checked;
     renderJob(data);
-    showToast("Manuel RFQ teklifi karşılaştırmaya eklendi.", "success");
+    showToast(isEdit ? "Teklif güncellendi." : "Tedarikçi teklifi kaydedildi.", "success");
+
+    if (goNext) {
+      const idx = data.items.findIndex((ic) => ic.item.item_id === itemId);
+      if (idx >= 0 && idx + 1 < data.items.length) {
+        openRfqModal({
+          itemId: data.items[idx + 1].item.item_id,
+          keepSupplier: supplier,
+        });
+        return;
+      }
+    }
+    closeRfqModal();
+  }
+
+  async function toggleSelectOffer(offerId) {
+    if (!currentJob || !offerId) return;
+    const res = await fetch(`/api/jobs/${currentJob.job_id}/select-offer/${offerId}`, {
+      method: "POST",
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.detail || "Teklif seçimi güncellenemedi.", "error");
+      return;
+    }
+    renderJob(data);
+    showToast("Seçilen teklif güncellendi.", "success");
   }
 
   async function deleteManualRfq(offerId) {
@@ -588,23 +756,22 @@
     });
     const data = await res.json();
     if (!res.ok) {
-      showToast(data.detail || "Manuel teklif silinemedi.", "error");
+      showToast(data.detail || "Teklif silinemedi.", "error");
       return;
     }
     renderJob(data);
-    showToast("Manuel teklif silindi.", "info");
+    showToast("Teklif silindi.", "info");
   }
 
   async function exportFile(format) {
     if (!currentJob) return;
-    const url = `/api/export?job_id=${encodeURIComponent(currentJob.job_id)}&format=${format}`;
-    window.location.href = url;
+    window.location.href = `/api/export?job_id=${encodeURIComponent(
+      currentJob.job_id
+    )}&format=${format}`;
     setTimeout(async () => {
       try {
         const res = await fetch(`/api/jobs/${currentJob.job_id}`);
-        if (res.ok) {
-          renderJob(await res.json());
-        }
+        if (res.ok) renderJob(await res.json());
       } catch (e) {}
     }, 800);
   }
@@ -648,38 +815,69 @@
 
   el("addRowBtn").addEventListener("click", () => {
     const tbody = el("previewBody");
-    tbody.appendChild(createPreviewRow({ raw_name: "", quantity: 1, unit: "adet" }, tbody.children.length + 1));
+    tbody.appendChild(
+      createPreviewRow({ raw_name: "", quantity: 1, unit: "adet" }, tbody.children.length + 1)
+    );
   });
   el("saveItemsBtn").addEventListener("click", () => saveItems(false));
   el("compareBtn").addEventListener("click", runCompare);
   el("exportXlsxBtn").addEventListener("click", () => exportFile("xlsx"));
   el("exportCsvBtn").addEventListener("click", () => exportFile("csv"));
 
+  el("toggleRfqGenBtn").addEventListener("click", async () => {
+    const box = el("rfqGeneratorBox");
+    box.classList.toggle("hidden");
+    if (!box.classList.contains("hidden")) {
+      await saveItems(true);
+      await loadRfqText();
+    }
+  });
+  el("refreshRfqTextBtn").addEventListener("click", async () => {
+    await saveItems(true);
+    await loadRfqText();
+  });
+  el("copyRfqTextBtn").addEventListener("click", async () => {
+    const txt = el("rfqGenOutput").value;
+    if (!txt) return;
+    try {
+      await navigator.clipboard.writeText(txt);
+      showToast("RFQ talep metni panoya kopyalandı.", "success");
+    } catch (e) {
+      el("rfqGenOutput").select();
+      document.execCommand("copy");
+      showToast("RFQ talep metni kopyalandı.", "success");
+    }
+  });
+  el("downloadRfqTxtBtn").addEventListener("click", () => {
+    if (!currentJob) return;
+    window.location.href = `/api/jobs/${currentJob.job_id}/rfq-request?${buildRfqQueryParams("txt")}`;
+  });
+  el("downloadRfqCsvBtn").addEventListener("click", () => {
+    if (!currentJob) return;
+    window.location.href = `/api/jobs/${currentJob.job_id}/rfq-request?${buildRfqQueryParams("csv")}`;
+  });
+
+  el("topAddQuoteBtn").addEventListener("click", () => openRfqModal());
   el("closeRfqModal").addEventListener("click", closeRfqModal);
   el("cancelRfqBtn").addEventListener("click", closeRfqModal);
   el("rfqForm").addEventListener("submit", submitRfq);
-  const rfqSel = el("rfqItemSelect");
-  if (rfqSel) {
-    rfqSel.addEventListener("change", (e) => {
-      const opt = e.target.selectedOptions[0];
-      if (!opt) return;
-      el("rfqItemId").value = opt.value;
-      const u = opt.dataset.unit || "adet";
-      el("rfqItemLabel").textContent = `Kalem: ${opt.dataset.name} (Talep birimi: ${u})`;
-      if (["adet", "kg", "m2", "paket", "torba", "kutu", "kova", "rulo"].includes(u.toLowerCase())) {
-        el("rfqUnit").value = u.toLowerCase();
-      }
-    });
-  }
-  const ctaBtn = el("ctaOpenRfqBtn");
-  if (ctaBtn) {
-    ctaBtn.addEventListener("click", () => {
-      if (currentJob && currentJob.items && currentJob.items.length) {
-        const first = currentJob.items[0].item;
-        openRfqModal(first.item_id, first.raw_name, first.unit);
-      }
-    });
-  }
+  el("rfqCurrency").addEventListener("change", syncCurrencyFields);
+  el("rfqShippingType").addEventListener("change", syncShippingFields);
+
+  el("rfqItemSelect").addEventListener("change", (e) => {
+    const opt = e.target.selectedOptions[0];
+    if (!opt) return;
+    el("rfqItemId").value = opt.value;
+    const u = opt.dataset.unit || "adet";
+    el("rfqItemLabel").textContent = `Talep birimi: ${u}`;
+    if (
+      ["adet", "kg", "ton", "m2", "paket", "torba", "kutu", "kova", "rulo"].includes(
+        u.toLowerCase()
+      )
+    ) {
+      el("rfqUnit").value = u.toLowerCase();
+    }
+  });
 
   el("recentJobsSelect").addEventListener("change", async (e) => {
     const id = e.target.value;

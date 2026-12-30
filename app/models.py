@@ -1,4 +1,4 @@
-"""Uygulama veri modelleri (Pydantic v2)."""
+"""Uygulama veri modelleri (Pydantic v2) — RFQ & Teklif Karşılaştırma."""
 
 from __future__ import annotations
 
@@ -19,6 +19,12 @@ class PriceStatus(str, Enum):
     UNVERIFIED = "Fiyat doğrulanamadı"
     UNIT_WARNING = "Birim uyarısı"
     MANUAL = "Manuel Teklif"
+
+
+class RFQItemState(str, Enum):
+    WAITING = "Teklif Bekleniyor"
+    RECEIVED = "Teklif Alındı"
+    COMPARED = "Karşılaştırıldı"
 
 
 class MaterialItem(BaseModel):
@@ -48,14 +54,22 @@ class OfferResult(BaseModel):
     item_id: Optional[str] = None
     source_key: str
     source_name: str
+    supplier_name: str = ""
     is_manual: bool = False
     product_title: str = ""
     raw_price: Optional[float] = None
     currency: str = "TRY"
+    fx_rate: float = 1.0
     offer_unit: str = ""
     pack_size: Optional[float] = None
     normalized_unit: Optional[str] = None
     normalized_unit_price: Optional[float] = None
+    shipping_type: str = "belirtilmedi"  # dahil | haric | belirtilmedi
+    shipping_cost: float = 0.0
+    payment_terms: str = ""
+    delivery_time: str = ""
+    valid_until: str = ""
+    estimated_total_try: Optional[float] = None
     unit_warning: bool = False
     unit_warning_reason: str = ""
     confidence_score: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -64,16 +78,40 @@ class OfferResult(BaseModel):
     fetched_at: Optional[str] = None
     notes: str = ""
     is_cheapest_winner: bool = False
+    is_selected: bool = False
 
 
 class ManualRFQRequest(BaseModel):
     item_id: str = Field(..., min_length=1)
     supplier_name: str = Field(..., min_length=1, max_length=200)
     raw_price: float = Field(..., gt=0)
+    currency: str = Field(default="TRY", max_length=10)
+    fx_rate: float = Field(default=1.0, gt=0)
     offer_unit: str = Field(default="adet", min_length=1, max_length=50)
     pack_size: float = Field(default=1.0, gt=0)
+    shipping_type: str = Field(default="dahil", max_length=20)
+    shipping_cost: float = Field(default=0.0, ge=0)
+    payment_terms: str = Field(default="", max_length=200)
+    delivery_time: str = Field(default="", max_length=100)
+    valid_until: str = Field(default="", max_length=40)
     source_url: Optional[str] = Field(default=None, max_length=1000)
     notes: str = Field(default="", max_length=500)
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def _norm_currency(cls, v: object) -> str:
+        c = str(v or "TRY").strip().upper()
+        return c if c in {"TRY", "USD", "EUR"} else "TRY"
+
+    @field_validator("shipping_type", mode="before")
+    @classmethod
+    def _norm_shipping(cls, v: object) -> str:
+        s = str(v or "belirtilmedi").strip().lower()
+        if s in {"dahil", "included", "nakliye dahil"}:
+            return "dahil"
+        if s in {"haric", "hariç", "excluded", "nakliye hariç", "nakliye haric"}:
+            return "haric"
+        return "belirtilmedi"
 
     @field_validator("source_url", mode="before")
     @classmethod
@@ -108,6 +146,9 @@ class ItemComparisonResponse(BaseModel):
     offers: List[OfferResult] = Field(default_factory=list)
     winner: Optional[OfferResult] = None
     estimated_line_total: Optional[float] = None
+    rfq_state: str = RFQItemState.WAITING.value
+    valid_quote_count: int = 0
+    manual_quote_count: int = 0
 
 
 class JobKPIs(BaseModel):
@@ -115,6 +156,10 @@ class JobKPIs(BaseModel):
     verified_items: int = 0
     winner_items: int = 0
     warning_or_unverified_items: int = 0
+    waiting_items: int = 0
+    quoted_items: int = 0
+    compared_items: int = 0
+    supplier_count: int = 0
     estimated_grand_total: float = 0.0
     total_offers: int = 0
     manual_offers: int = 0

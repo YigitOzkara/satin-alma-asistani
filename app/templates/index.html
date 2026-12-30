@@ -10,16 +10,16 @@
   <header class="topbar">
     <div class="container topbar-inner">
       <div class="brand">
-        <div class="brand-icon">YA</div>
+        <div class="brand-icon">RFQ</div>
         <div>
           <h1>{{ app_name }}</h1>
-          <p class="subtitle">Kurumsal Birim Fiyat Kıyaslama &amp; RFQ Paneli</p>
+          <p class="subtitle">Keşif Listesi → Tedarikçi RFQ Talebi → Teklif Girişi &amp; Yan Yana Kıyaslama</p>
         </div>
       </div>
 
       <div class="topbar-controls">
         <span class="mode-badge {% if demo_mode %}mode-demo{% else %}mode-live{% endif %}" id="modeBadge">
-          {% if demo_mode %}DEMO MODU{% else %}CANLI MOD{% endif %}
+          {% if demo_mode %}DEMO MODU{% else %}RFQ &amp; TEKLİF MODU{% endif %}
         </span>
         <select id="recentJobsSelect" class="select-compact" title="Önceki İşler">
           <option value="">Geçmiş iş seçin...</option>
@@ -34,43 +34,42 @@
       <div class="step" data-step="PARSED" id="stepParsed">
         <span class="step-num">1</span>
         <div>
-          <strong>PARSED</strong>
-          <small>Dosya Okuma &amp; Önizleme</small>
+          <strong>KEŞİF &amp; LİSTE</strong>
+          <small>Dosya Okuma &amp; Düzenleme</small>
         </div>
       </div>
       <div class="step-arrow">→</div>
       <div class="step" data-step="COMPARED" id="stepCompared">
         <span class="step-num">2</span>
         <div>
-          <strong>COMPARED</strong>
-          <small>Fiyat Arama &amp; Kıyaslama</small>
+          <strong>RFQ &amp; TEKLİFLER</strong>
+          <small>Talep Üretimi &amp; Yan Yana Kıyas</small>
         </div>
       </div>
       <div class="step-arrow">→</div>
       <div class="step" data-step="EXPORTED" id="stepExported">
         <span class="step-num">3</span>
         <div>
-          <strong>EXPORTED</strong>
-          <small>Excel / CSV Dışa Aktarım</small>
+          <strong>KARAR &amp; RAPOR</strong>
+          <small>Teklif Matrisi Dışa Aktarım</small>
         </div>
       </div>
       <div class="job-meta" id="jobMeta">Aktif iş yok</div>
     </section>
 
-    <!-- Uyarı / Bildirim Kutusu -->
     <div id="toastArea"></div>
 
     <!-- 1. Dosya Yükleme -->
     <section class="card" id="uploadSection">
       <div class="section-header">
-        <h2>1. Malzeme Listesi Yükle</h2>
-        <span class="muted">İzin verilen formatlar: {{ allowed_extensions }} (Maks. {{ max_upload_mb }} MB)</span>
+        <h2>1. Keşif / Malzeme Listesi Yükle</h2>
+        <span class="muted">Desteklenen formatlar: {{ allowed_extensions }} (Maks. {{ max_upload_mb }} MB)</span>
       </div>
 
       <div class="dropzone" id="dropzone">
         <input type="file" id="fileInput" accept=".xlsx,.xls,.csv,.pdf,.docx" hidden />
         <div class="dropzone-content">
-          <p class="drop-title">Dosyanızı buraya sürükleyip bırakın veya seçin</p>
+          <p class="drop-title">Keşif veya malzeme listenizi sürükleyip bırakın</p>
           <p class="muted">Excel (.xlsx/.xls/.csv), PDF (.pdf) veya Word (.docx)</p>
           <div class="drop-actions">
             <button type="button" class="btn btn-primary" id="browseBtn">Dosya Seç</button>
@@ -82,13 +81,13 @@
       <div id="warningsBox" class="alert alert-warning hidden"></div>
     </section>
 
-    <!-- 2. Önizleme ve Satır Düzenleme -->
+    <!-- 2. Önizleme, Düzenleme ve RFQ Talep Üretici -->
     <section class="card hidden" id="previewSection">
       <div class="section-header">
-        <h2>2. Ayrıştırılan Kalemler (Düzenlenebilir Önizleme)</h2>
+        <h2>2. Malzeme Listesi &amp; RFQ Talep Üretici</h2>
         <div class="header-actions">
           <button type="button" class="btn btn-outline btn-sm" id="addRowBtn">+ Satır Ekle</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="saveItemsBtn">Değişiklikleri Kaydet</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="saveItemsBtn">Listeyi Kaydet</button>
         </div>
       </div>
 
@@ -109,29 +108,75 @@
         </table>
       </div>
 
-      <div class="compare-toolbar">
-        <div class="source-list">
-          <span class="toolbar-label">Fiyat Kaynakları:</span>
-          {% for src in sources %}
-          <label class="checkbox-pill {% if not src.enabled %}checkbox-pill-disabled{% endif %}" title="{{ src.disabled_reason if not src.enabled else src.category_note }}">
-            <input type="checkbox" class="source-checkbox" value="{{ src.source_key }}" {% if src.enabled %}checked{% else %}disabled{% endif %} />
-            <span>{{ src.source_name }}{% if not src.enabled %} <small>(Kapalı)</small>{% endif %}</span>
-          </label>
-          {% endfor %}
-        </div>
-        <button type="button" class="btn btn-primary btn-lg" id="compareBtn">
-          Fiyatları Ara ve Karşılaştır
+      <div class="rfq-primary-actions">
+        <button type="button" class="btn btn-primary" id="toggleRfqGenBtn">
+          RFQ Talep Listesi Üret (Metin / CSV / TXT)
+        </button>
+        <button type="button" class="btn btn-success" id="topAddQuoteBtn">
+          + Tedarikçi Teklifi Gir
         </button>
       </div>
+
+      <!-- Tedarikçi Bazlı RFQ Talep Üretici Paneli -->
+      <div id="rfqGeneratorBox" class="rfq-gen-box hidden">
+        <div class="rfq-gen-grid">
+          <label>
+            Tedarikçi Adı (opsiyonel)
+            <input type="text" id="rfqGenSupplier" placeholder="Örn: Ege Yapı Malzemeleri" />
+          </label>
+          <label>
+            Teslim Yeri / Şantiye
+            <input type="text" id="rfqGenLocation" placeholder="Örn: Manisa OSB Depo" />
+          </label>
+          <label>
+            Son Teklif Tarihi
+            <input type="date" id="rfqGenDeadline" />
+          </label>
+          <label>
+            Ek Not
+            <input type="text" id="rfqGenNote" placeholder="Örn: Nakliye dahil fiyat tercih edilir" />
+          </label>
+        </div>
+        <div class="rfq-gen-buttons">
+          <button type="button" class="btn btn-secondary btn-sm" id="refreshRfqTextBtn">Metni Güncelle</button>
+          <button type="button" class="btn btn-primary btn-sm" id="copyRfqTextBtn">Panoya Kopyala</button>
+          <button type="button" class="btn btn-outline btn-sm" id="downloadRfqTxtBtn">TXT İndir</button>
+          <button type="button" class="btn btn-outline btn-sm" id="downloadRfqCsvBtn">Tedarikçi Şablonu (.csv) İndir</button>
+        </div>
+        <textarea id="rfqGenOutput" class="rfq-textarea" rows="10" readonly placeholder="RFQ talep metni burada oluşturulacak..."></textarea>
+      </div>
+
+      <!-- Opsiyonel Açık Web Referans Fiyat Kontrolü -->
+      <details class="ref-drawer" id="refDrawer">
+        <summary>Opsiyonel: Açık Web Kaynaklarından Referans Fiyat Kontrolü</summary>
+        <div class="ref-drawer-body">
+          <p class="muted" style="margin-top:0">
+            Yapı malzemesi tedarikçilerinin çoğu teklifle (RFQ) çalışır. Bu alan sadece açık fiyat sunan kaynaklardan referans karşılaştırma almak içindir; zorunlu değildir.
+          </p>
+          <div class="compare-toolbar" style="border-top:none; padding-top:4px; margin-top:4px;">
+            <div class="source-list">
+              {% for src in sources %}
+              <label class="checkbox-pill {% if not src.enabled %}checkbox-pill-disabled{% endif %}" title="{{ src.disabled_reason if not src.enabled else src.category_note }}">
+                <input type="checkbox" class="source-checkbox" value="{{ src.source_key }}" {% if src.enabled %}checked{% else %}disabled{% endif %} />
+                <span>{{ src.source_name }}{% if not src.enabled %} <small>(Kapalı)</small>{% endif %}</span>
+              </label>
+              {% endfor %}
+            </div>
+            <button type="button" class="btn btn-outline btn-sm" id="compareBtn">
+              Referans Fiyatları Çek
+            </button>
+          </div>
+        </div>
+      </details>
     </section>
 
-    <!-- 3. Karşılaştırma Sonuçları -->
+    <!-- 3. Tedarikçi Teklifleri ve Yan Yana Karşılaştırma -->
     <section class="card hidden" id="resultsSection">
       <div class="section-header">
-        <h2>3. Birim Fiyat Karşılaştırma Sonuçları</h2>
+        <h2>3. Tedarikçi Teklifleri &amp; Yan Yana Maliyet Kıyaslaması</h2>
         <div class="header-actions">
-          <button type="button" class="btn btn-success btn-sm" id="exportXlsxBtn">Excel (.xlsx) İndir</button>
-          <button type="button" class="btn btn-outline btn-sm" id="exportCsvBtn">CSV (.csv) İndir</button>
+          <button type="button" class="btn btn-success btn-sm" id="exportXlsxBtn">Teklif Matrisi (.xlsx) İndir</button>
+          <button type="button" class="btn btn-outline btn-sm" id="exportCsvBtn">Matris (.csv) İndir</button>
         </div>
       </div>
 
@@ -141,51 +186,39 @@
           <strong class="kpi-value" id="kpiTotalItems">0</strong>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Kazanan Belirlenen</span>
-          <strong class="kpi-value text-success" id="kpiWinnerItems">0</strong>
+          <span class="kpi-label">Teklif Bekleyen</span>
+          <strong class="kpi-value text-warn" id="kpiWaitingItems">0</strong>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Tahmini Toplam (En Uygun)</span>
+          <span class="kpi-label">Teklif Alınan / Karşılaştırılan</span>
+          <strong class="kpi-value text-success" id="kpiQuotedCompared">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Seçilen Toplam Maliyet (TL)</span>
           <strong class="kpi-value" id="kpiGrandTotal">0,00 TL</strong>
-        </div>
-        <div class="kpi-card">
-          <span class="kpi-label">Uyarı / Doğrulanamayan</span>
-          <strong class="kpi-value text-warn" id="kpiWarnItems">0</strong>
         </div>
       </div>
 
       <div id="sourceHealthBar" class="source-health-bar hidden"></div>
 
-      <div id="allUnverifiedCta" class="alert alert-rfq-cta hidden">
-        <div>
-          <strong>Hiçbir otomatik kaynaktan doğrulanmış yapı malzemesi fiyatı dönmedi.</strong>
-          <div class="muted">Aksesuar eşleşmeleri ve WAF/erişim engelli kaynaklar elendi. Doğrudan tedarikçi teklifinizi ekleyerek karşılaştırmaya devam edebilirsiniz.</div>
-        </div>
-        <button type="button" class="btn btn-primary btn-sm" id="ctaOpenRfqBtn">+ Hemen Manuel Teklif / RFQ Gir</button>
-      </div>
-
       <div class="rule-note">
-        <strong>İş Kuralı:</strong> Ham fiyat değil, normalize birim fiyat (<code>TL/adet</code>, <code>TL/kg</code>, <code>TL/m2</code>, <code>TL/paket</code>) kıyaslanır.
-        Geçerli <code>source_url</code>, <code>fetched_at</code> ve en az <strong>%70 güven skoru</strong> olmayan otomatik teklifler "En Ucuz Kazanan" olarak işaretlenmez.
-        {% if not demo_mode %}
-        <div class="live-helper-note">
-          <strong>Canlı Mod Notu:</strong> WAF/erişim engeli veya zaman aşımı dönen kaynaklar <strong>"Fiyat doğrulanamadı"</strong> olarak ayrı rozetle işaretlenir; ilgili satırdaki <strong>+ Manuel Teklif Gir</strong> düğmesiyle teklifinizi hızlıca ekleyebilirsiniz.
-        </div>
-        {% endif %}
+        <strong>Kıyaslama Kuralı:</strong> Dövizli teklifler TL kuruna, farklı birimler (<code>ton → kg</code>, <code>torba → kg</code>, <code>kutu → m2</code>) talep birimine normalize edilir.
+        En uygun teklif <strong>toplam maliyet (malzeme + hariçse nakliye)</strong> üzerinden öne çıkarılır; istediğiniz teklifi <strong>Seç</strong> butonuyla sabitleyebilirsiniz.
       </div>
 
       <div id="comparisonList" class="comparison-list"></div>
     </section>
   </main>
 
-  <!-- Manuel Teklif / RFQ Modal -->
+  <!-- Tedarikçi Teklifi Ekle / Düzenle Modal -->
   <div class="modal-backdrop hidden" id="rfqModal">
-    <div class="modal">
+    <div class="modal modal-lg">
       <div class="modal-header">
-        <h3>Manuel Teklif / RFQ Ekle</h3>
+        <h3 id="rfqModalTitle">Tedarikçi Teklifi Gir (RFQ)</h3>
         <button type="button" class="modal-close" id="closeRfqModal">&times;</button>
       </div>
       <form id="rfqForm">
+        <input type="hidden" id="rfqOfferId" />
         <input type="hidden" id="rfqItemId" />
         <label class="full-width" id="rfqItemSelectWrap">
           Malzeme Kalemi
@@ -199,14 +232,27 @@
             <input type="text" id="rfqSupplier" required placeholder="Örn: Ege Yapı Ticaret" />
           </label>
           <label>
-            Ham Fiyat (TL) *
+            Teklif Fiyatı (Birim / Paket) *
             <input type="number" id="rfqPrice" step="0.01" min="0.01" required placeholder="Örn: 225.00" />
+          </label>
+          <label>
+            Para Birimi
+            <select id="rfqCurrency">
+              <option value="TRY">TRY (TL)</option>
+              <option value="USD">USD ($)</option>
+              <option value="EUR">EUR (€)</option>
+            </select>
+          </label>
+          <label id="rfqFxWrap" class="hidden">
+            TL Döviz Kuru *
+            <input type="number" id="rfqFxRate" step="0.0001" min="0.0001" value="1" placeholder="Örn: 36.50" />
           </label>
           <label>
             Teklif Birimi *
             <select id="rfqUnit">
               <option value="adet">adet</option>
               <option value="kg">kg</option>
+              <option value="ton">ton</option>
               <option value="m2">m2</option>
               <option value="paket">paket</option>
               <option value="torba">torba</option>
@@ -216,25 +262,53 @@
             </select>
           </label>
           <label>
-            Paket / Birim İçeriği
+            Paket İçeriği
             <input type="number" id="rfqPackSize" step="0.01" min="0.01" value="1" />
             <small class="muted">Örn: 50 kg torba için 50 girin</small>
+          </label>
+          <label>
+            Nakliye Durumu
+            <select id="rfqShippingType">
+              <option value="dahil">Nakliye Dahil</option>
+              <option value="haric">Nakliye Hariç</option>
+              <option value="belirtilmedi">Belirtilmedi</option>
+            </select>
+          </label>
+          <label id="rfqShipCostWrap" class="hidden">
+            Nakliye Tutarı (TL)
+            <input type="number" id="rfqShippingCost" step="0.01" min="0" value="0" placeholder="Örn: 1500.00" />
+          </label>
+          <label>
+            Vade / Ödeme Notu
+            <input type="text" id="rfqPaymentTerms" placeholder="Örn: 30 gün vade / Peşin %3" />
+          </label>
+          <label>
+            Teslim Süresi
+            <input type="text" id="rfqDeliveryTime" placeholder="Örn: 3 iş günü / Stoktan" />
+          </label>
+          <label>
+            Teklif Geçerlilik Tarihi
+            <input type="date" id="rfqValidUntil" />
+          </label>
+          <label>
+            Kaynak Linki / Belge URL (opsiyonel)
+            <input type="url" id="rfqUrl" placeholder="https://..." />
           </label>
         </div>
 
         <label class="full-width">
-          Kaynak Linki (URL)
-          <input type="url" id="rfqUrl" placeholder="https://... (Boş bırakılırsa otomatik kazanan seçilmez)" />
+          Notlar / Açıklama
+          <textarea id="rfqNotes" rows="2" placeholder="KDV, marka eşdeğeri, e-posta/telefon teklif notu..."></textarea>
         </label>
 
-        <label class="full-width">
-          Kaynak Notu / Teklif Detayı
-          <textarea id="rfqNotes" rows="2" placeholder="Telefon teklifi, teslim süresi, KDV/nakliye notu..."></textarea>
+        <label class="inline-check" id="rfqNextWrap">
+          <input type="checkbox" id="rfqContinueNext" />
+          <span>Kaydettikten sonra aynı tedarikçiyle sonraki kaleme geç</span>
         </label>
 
         <div class="modal-actions">
           <button type="button" class="btn btn-outline" id="cancelRfqBtn">İptal</button>
-          <button type="submit" class="btn btn-primary">Teklifi Karşılaştırmaya Ekle</button>
+          <button type="submit" class="btn btn-primary" id="rfqSubmitBtn">Teklifi Kaydet</button>
         </div>
       </form>
     </div>
@@ -242,7 +316,7 @@
 
   <footer class="footer">
     <div class="container muted">
-      {{ app_name }} • Tek modüler FastAPI + SQLite uygulaması • Hassas veriler loglarda otomatik maskelenir.
+      {{ app_name }} • FastAPI + SQLite • Hassas veriler loglarda otomatik maskelenir.
     </div>
   </footer>
 

@@ -157,6 +157,12 @@ def format_tl_unit(unit: Optional[str]) -> str:
     return f"TL/{unit}"
 
 
+def canonical_requested_quantity(quantity: float, requested_unit: str) -> Tuple[Optional[str], float]:
+    """Talep edilen miktarı kanonik birime çevirir (ör: 5 ton -> ('kg', 5000.0))."""
+    canon, factor = canonicalize_unit(requested_unit)
+    return canon, float(quantity) * factor
+
+
 def normalize_offer_price(
     requested_unit: str,
     raw_price: Optional[float],

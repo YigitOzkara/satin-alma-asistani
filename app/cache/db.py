@@ -84,14 +84,22 @@ class Database:
                     item_id TEXT NOT NULL,
                     source_key TEXT NOT NULL,
                     source_name TEXT NOT NULL,
+                    supplier_name TEXT NOT NULL DEFAULT '',
                     is_manual INTEGER NOT NULL DEFAULT 0,
                     product_title TEXT NOT NULL DEFAULT '',
                     raw_price REAL,
                     currency TEXT NOT NULL DEFAULT 'TRY',
+                    fx_rate REAL NOT NULL DEFAULT 1.0,
                     offer_unit TEXT NOT NULL DEFAULT '',
                     pack_size REAL,
                     normalized_unit TEXT,
                     normalized_unit_price REAL,
+                    shipping_type TEXT NOT NULL DEFAULT 'belirtilmedi',
+                    shipping_cost REAL NOT NULL DEFAULT 0.0,
+                    payment_terms TEXT NOT NULL DEFAULT '',
+                    delivery_time TEXT NOT NULL DEFAULT '',
+                    valid_until TEXT NOT NULL DEFAULT '',
+                    estimated_total_try REAL,
                     unit_warning INTEGER NOT NULL DEFAULT 0,
                     unit_warning_reason TEXT NOT NULL DEFAULT '',
                     confidence_score REAL NOT NULL DEFAULT 0.0,
@@ -100,6 +108,7 @@ class Database:
                     fetched_at TEXT,
                     notes TEXT NOT NULL DEFAULT '',
                     is_cheapest_winner INTEGER NOT NULL DEFAULT 0,
+                    is_selected INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE,
                     FOREIGN KEY (item_id) REFERENCES job_items(item_id) ON DELETE CASCADE
                 );
@@ -119,6 +128,28 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_price_cache_expires ON price_cache(expires_at);
                 """
             )
+            self._migrate_columns(conn)
+
+    def _migrate_columns(self, conn: sqlite3.Connection) -> None:
+        """Mevcut SQLite veritabanlarını yeni RFQ sütunlarıyla güvenli şekilde günceller."""
+        existing = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(item_offers)").fetchall()
+        }
+        migrations = [
+            ("supplier_name", "TEXT NOT NULL DEFAULT ''"),
+            ("fx_rate", "REAL NOT NULL DEFAULT 1.0"),
+            ("shipping_type", "TEXT NOT NULL DEFAULT 'belirtilmedi'"),
+            ("shipping_cost", "REAL NOT NULL DEFAULT 0.0"),
+            ("payment_terms", "TEXT NOT NULL DEFAULT ''"),
+            ("delivery_time", "TEXT NOT NULL DEFAULT ''"),
+            ("valid_until", "TEXT NOT NULL DEFAULT ''"),
+            ("estimated_total_try", "REAL"),
+            ("is_selected", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing:
+                conn.execute(f"ALTER TABLE item_offers ADD COLUMN {col_name} {col_def}")
 
     def create_job(
         self,
@@ -326,20 +357,24 @@ class Database:
                             """
                             UPDATE item_offers
                             SET normalized_unit = ?, normalized_unit_price = ?,
+                                fx_rate = ?, estimated_total_try = ?,
                                 unit_warning = ?, unit_warning_reason = ?,
                                 confidence_score = ?, status = ?, notes = ?,
-                                is_cheapest_winner = ?
+                                is_cheapest_winner = ?, is_selected = ?
                             WHERE offer_id = ? AND job_id = ?
                             """,
                             (
                                 o.normalized_unit,
                                 o.normalized_unit_price,
+                                float(o.fx_rate or 1.0),
+                                o.estimated_total_try,
                                 int(o.unit_warning),
                                 o.unit_warning_reason,
                                 float(o.confidence_score),
                                 o.status,
                                 o.notes,
                                 int(o.is_cheapest_winner),
+                                int(o.is_selected),
                                 o.offer_id,
                                 job_id,
                             ),
@@ -356,12 +391,14 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO item_offers (
-                        offer_id, job_id, item_id, source_key, source_name, is_manual,
-                        product_title, raw_price, currency, offer_unit, pack_size,
-                        normalized_unit, normalized_unit_price, unit_warning,
-                        unit_warning_reason, confidence_score, status, source_url,
-                        fetched_at, notes, is_cheapest_winner
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        offer_id, job_id, item_id, source_key, source_name, supplier_name,
+                        is_manual, product_title, raw_price, currency, fx_rate, offer_unit,
+                        pack_size, normalized_unit, normalized_unit_price, shipping_type,
+                        shipping_cost, payment_terms, delivery_time, valid_until,
+                        estimated_total_try, unit_warning, unit_warning_reason,
+                        confidence_score, status, source_url, fetched_at, notes,
+                        is_cheapest_winner, is_selected
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         offer_id,
@@ -369,14 +406,22 @@ class Database:
                         item_id,
                         o.source_key,
                         o.source_name,
+                        o.supplier_name or o.source_name,
                         int(o.is_manual),
                         o.product_title,
                         o.raw_price,
                         o.currency,
+                        float(o.fx_rate or 1.0),
                         o.offer_unit,
                         o.pack_size,
                         o.normalized_unit,
                         o.normalized_unit_price,
+                        o.shipping_type or "belirtilmedi",
+                        float(o.shipping_cost or 0.0),
+                        o.payment_terms or "",
+                        o.delivery_time or "",
+                        o.valid_until or "",
+                        o.estimated_total_try,
                         int(o.unit_warning),
                         o.unit_warning_reason,
                         float(o.confidence_score),
@@ -385,6 +430,7 @@ class Database:
                         o.fetched_at,
                         o.notes,
                         int(o.is_cheapest_winner),
+                        int(o.is_selected),
                     ),
                 )
 
@@ -394,12 +440,14 @@ class Database:
             conn.execute(
                 """
                 INSERT INTO item_offers (
-                    offer_id, job_id, item_id, source_key, source_name, is_manual,
-                    product_title, raw_price, currency, offer_unit, pack_size,
-                    normalized_unit, normalized_unit_price, unit_warning,
-                    unit_warning_reason, confidence_score, status, source_url,
-                    fetched_at, notes, is_cheapest_winner
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    offer_id, job_id, item_id, source_key, source_name, supplier_name,
+                    is_manual, product_title, raw_price, currency, fx_rate, offer_unit,
+                    pack_size, normalized_unit, normalized_unit_price, shipping_type,
+                    shipping_cost, payment_terms, delivery_time, valid_until,
+                    estimated_total_try, unit_warning, unit_warning_reason,
+                    confidence_score, status, source_url, fetched_at, notes,
+                    is_cheapest_winner, is_selected
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     offer_id,
@@ -407,14 +455,22 @@ class Database:
                     offer.item_id,
                     offer.source_key,
                     offer.source_name,
+                    offer.supplier_name or offer.source_name,
                     1,
                     offer.product_title,
                     offer.raw_price,
                     offer.currency,
+                    float(offer.fx_rate or 1.0),
                     offer.offer_unit,
                     offer.pack_size,
                     offer.normalized_unit,
                     offer.normalized_unit_price,
+                    offer.shipping_type or "belirtilmedi",
+                    float(offer.shipping_cost or 0.0),
+                    offer.payment_terms or "",
+                    offer.delivery_time or "",
+                    offer.valid_until or "",
+                    offer.estimated_total_try,
                     int(offer.unit_warning),
                     offer.unit_warning_reason,
                     float(offer.confidence_score),
@@ -423,6 +479,7 @@ class Database:
                     offer.fetched_at,
                     offer.notes,
                     int(offer.is_cheapest_winner),
+                    int(offer.is_selected),
                 ),
             )
             conn.execute(
@@ -430,6 +487,79 @@ class Database:
                 (now_utc_iso(), job_id),
             )
         return offer_id
+
+    def update_manual_offer(self, job_id: str, offer_id: str, offer: OfferResult) -> Optional[str]:
+        """Mevcut manuel RFQ teklifini günceller ve item_id döndürür."""
+        with _lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT item_id FROM item_offers WHERE job_id = ? AND offer_id = ? AND is_manual = 1",
+                (job_id, offer_id),
+            ).fetchone()
+            if not row:
+                return None
+            item_id = row["item_id"]
+            conn.execute(
+                """
+                UPDATE item_offers
+                SET source_name = ?, supplier_name = ?, product_title = ?,
+                    raw_price = ?, currency = ?, fx_rate = ?, offer_unit = ?,
+                    pack_size = ?, shipping_type = ?, shipping_cost = ?,
+                    payment_terms = ?, delivery_time = ?, valid_until = ?,
+                    source_url = ?, fetched_at = ?, notes = ?
+                WHERE job_id = ? AND offer_id = ? AND is_manual = 1
+                """,
+                (
+                    offer.source_name,
+                    offer.supplier_name or offer.source_name,
+                    offer.product_title,
+                    offer.raw_price,
+                    offer.currency,
+                    float(offer.fx_rate or 1.0),
+                    offer.offer_unit,
+                    offer.pack_size,
+                    offer.shipping_type or "belirtilmedi",
+                    float(offer.shipping_cost or 0.0),
+                    offer.payment_terms or "",
+                    offer.delivery_time or "",
+                    offer.valid_until or "",
+                    offer.source_url,
+                    offer.fetched_at,
+                    offer.notes,
+                    job_id,
+                    offer_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE jobs SET updated_at = ? WHERE job_id = ?",
+                (now_utc_iso(), job_id),
+            )
+            return item_id
+
+    def set_selected_offer(self, job_id: str, offer_id: str) -> Optional[str]:
+        """Bir teklifi seçili olarak işaretler; aynı kalemdeki diğer seçim bayraklarını temizler."""
+        with _lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT item_id, is_selected FROM item_offers WHERE job_id = ? AND offer_id = ?",
+                (job_id, offer_id),
+            ).fetchone()
+            if not row:
+                return None
+            item_id = row["item_id"]
+            new_val = 0 if bool(row["is_selected"]) else 1
+            conn.execute(
+                "UPDATE item_offers SET is_selected = 0 WHERE job_id = ? AND item_id = ?",
+                (job_id, item_id),
+            )
+            if new_val:
+                conn.execute(
+                    "UPDATE item_offers SET is_selected = 1 WHERE job_id = ? AND offer_id = ?",
+                    (job_id, offer_id),
+                )
+            conn.execute(
+                "UPDATE jobs SET updated_at = ? WHERE job_id = ?",
+                (now_utc_iso(), job_id),
+            )
+            return item_id
 
     def delete_offer(self, job_id: str, offer_id: str, manual_only: bool = True) -> Optional[str]:
         """Teklifi siler ve etkilenen item_id değerini döndürür."""
@@ -461,20 +591,24 @@ class Database:
                     """
                     UPDATE item_offers
                     SET normalized_unit = ?, normalized_unit_price = ?,
+                        fx_rate = ?, estimated_total_try = ?,
                         unit_warning = ?, unit_warning_reason = ?,
                         confidence_score = ?, status = ?, notes = ?,
-                        is_cheapest_winner = ?
+                        is_cheapest_winner = ?, is_selected = ?
                     WHERE offer_id = ? AND job_id = ?
                     """,
                     (
                         o.normalized_unit,
                         o.normalized_unit_price,
+                        float(o.fx_rate or 1.0),
+                        o.estimated_total_try,
                         int(o.unit_warning),
                         o.unit_warning_reason,
                         float(o.confidence_score),
                         o.status,
                         o.notes,
                         int(o.is_cheapest_winner),
+                        int(o.is_selected),
                         o.offer_id,
                         job_id,
                     ),
@@ -484,12 +618,12 @@ class Database:
         with self._conn() as conn:
             if item_id:
                 rows = conn.execute(
-                    "SELECT * FROM item_offers WHERE job_id = ? AND item_id = ? ORDER BY is_cheapest_winner DESC, is_manual DESC, source_name ASC",
+                    "SELECT * FROM item_offers WHERE job_id = ? AND item_id = ? ORDER BY is_selected DESC, is_cheapest_winner DESC, is_manual DESC, source_name ASC",
                     (job_id, item_id),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM item_offers WHERE job_id = ? ORDER BY is_cheapest_winner DESC, is_manual DESC, source_name ASC",
+                    "SELECT * FROM item_offers WHERE job_id = ? ORDER BY is_selected DESC, is_cheapest_winner DESC, is_manual DESC, source_name ASC",
                     (job_id,),
                 ).fetchall()
             return [
@@ -498,14 +632,22 @@ class Database:
                     item_id=r["item_id"],
                     source_key=r["source_key"],
                     source_name=r["source_name"],
+                    supplier_name=r["supplier_name"] or r["source_name"],
                     is_manual=bool(r["is_manual"]),
                     product_title=r["product_title"],
                     raw_price=r["raw_price"],
                     currency=r["currency"],
+                    fx_rate=float(r["fx_rate"] or 1.0),
                     offer_unit=r["offer_unit"],
                     pack_size=r["pack_size"],
                     normalized_unit=r["normalized_unit"],
                     normalized_unit_price=r["normalized_unit_price"],
+                    shipping_type=r["shipping_type"] or "belirtilmedi",
+                    shipping_cost=float(r["shipping_cost"] or 0.0),
+                    payment_terms=r["payment_terms"] or "",
+                    delivery_time=r["delivery_time"] or "",
+                    valid_until=r["valid_until"] or "",
+                    estimated_total_try=r["estimated_total_try"],
                     unit_warning=bool(r["unit_warning"]),
                     unit_warning_reason=r["unit_warning_reason"],
                     confidence_score=float(r["confidence_score"]),
@@ -514,6 +656,7 @@ class Database:
                     fetched_at=r["fetched_at"],
                     notes=r["notes"],
                     is_cheapest_winner=bool(r["is_cheapest_winner"]),
+                    is_selected=bool(r["is_selected"]),
                 )
                 for r in rows
             ]

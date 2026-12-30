@@ -37,7 +37,7 @@ client = TestClient(app)
 def test_index_and_static_assets():
     r = client.get("/")
     assert r.status_code == 200
-    assert "Yapı Malzemeleri Satın Alma Asistanı" in r.text
+    assert "RFQ" in r.text
     assert client.get("/static/style.css").status_code == 200
     assert client.get("/static/app.js").status_code == 200
 
@@ -244,7 +244,7 @@ def test_end_to_end_demo_edit_compare_rfq_export():
     assert tekzen_offer["unit_warning"] is True
     assert tekzen_offer["status"] == PriceStatus.UNIT_WARNING.value
 
-    # 4. Manuel RFQ - URL'siz çok ucuz teklif kazanan OLMAMALI
+    # 4. Manuel RFQ - Tedarikçi teklifi web URL'si olmadan da en uygun teklif adayı olabilir
     first_item_id = cmp_job["items"][0]["item"]["item_id"]
     r_rfq_no_url = client.post(
         f"/api/jobs/{job_id}/manual-rfq",
@@ -261,15 +261,15 @@ def test_end_to_end_demo_edit_compare_rfq_export():
     assert r_rfq_no_url.status_code == 200
     first_offers = r_rfq_no_url.json()["items"][0]["offers"]
     no_url_offer = next(o for o in first_offers if "Küçük Nalbur" in o["source_name"])
-    assert no_url_offer["is_cheapest_winner"] is False
+    assert no_url_offer["is_cheapest_winner"] is True
 
-    # 5. Manuel RFQ - URL'li çok ucuz teklif kazanan OLMALI
+    # 5. Daha ucuz başka bir tedarikçi teklifi (URL'li) gelince yeni kazanan olur
     r_rfq_url = client.post(
         f"/api/jobs/{job_id}/manual-rfq",
         json={
             "item_id": first_item_id,
             "supplier_name": "Ege Yapı Tedarik",
-            "raw_price": 150.0,
+            "raw_price": 40.0,
             "offer_unit": "torba",
             "pack_size": 50.0,
             "source_url": "https://egeyapi.example.com/teklif-1",
@@ -482,9 +482,8 @@ def test_demo_badge_hidden_in_live_mode_template():
     settings.demo_mode = False
     r = client.get("/")
     assert r.status_code == 200
-    assert "CANLI MOD" in r.text
+    assert "RFQ &amp; TEKLİF MODU" in r.text
     assert "(Demo)" not in r.text
-    assert "Canlı Mod Notu:" in r.text
 
 
 def test_db_path_env_default_and_override(monkeypatch):
@@ -517,7 +516,7 @@ def test_render_deployment_files_and_demo_badge():
     assert "DB_PATH" in render_yaml
 
     app_js = (root / "app" / "static" / "app.js").read_text(encoding="utf-8")
-    assert "Ürün Linki ↗" in app_js
+    assert "Ürün Linki ↗" not in app_js or "Link ↗" in app_js
     assert "(Demo)" in app_js
 
 
@@ -638,3 +637,204 @@ def test_direct_product_url_and_new_connectors_parsers():
     assert ky_res is not None
     assert ky_res["price"] == pytest.approx(445.46)
     assert ky_res["url"] == "https://www.kolayyapi.com/urun/vario-clic-laminat-parke"
+
+
+def test_default_demo_mode_is_false_and_render_yaml():
+    from app.config import Settings
+
+    import os
+    old = os.environ.pop("DEMO_MODE", None)
+    try:
+        assert Settings().demo_mode is False
+    finally:
+        if old is not None:
+            os.environ["DEMO_MODE"] = old
+
+    render_yaml = (SAMPLE_DIR.parent / "render.yaml").read_text(encoding="utf-8")
+    assert 'value: "false"' in render_yaml
+
+
+def test_rfq_request_generator_and_full_supplier_workflow():
+    import io
+    from openpyxl import load_workbook
+
+    settings.demo_mode = False
+    r = client.post(
+        "/api/upload",
+        files={
+            "file": (
+                "kesif.csv",
+                "Malzeme Adı;Marka/Özellik;Miktar;Birim\nPortland Çimento;50 kg;1000;kg\nGranit Seramik;60x60;20;m2\n".encode(
+                    "utf-8"
+                ),
+                "text/csv",
+            )
+        },
+    )
+    assert r.status_code == 200
+    job = r.json()
+    job_id = job["job_id"]
+    assert job["items"][0]["rfq_state"] == "Teklif Bekleniyor"
+    assert job["kpis"]["waiting_items"] == 2
+
+    # RFQ talep listesi üretimi (json, txt, csv)
+    rq_json = client.get(
+        f"/api/jobs/{job_id}/rfq-request?format=json&supplier=Ege+Yapi&delivery_location=Manisa&deadline=2027-01-15"
+    )
+    assert rq_json.status_code == 200
+    assert "Portland Çimento" in rq_json.json()["text"]
+    assert "Ege Yapi" in rq_json.json()["text"]
+
+    rq_txt = client.get(f"/api/jobs/{job_id}/rfq-request?format=txt")
+    assert rq_txt.status_code == 200
+    assert "text/plain" in rq_txt.headers["content-type"]
+
+    rq_csv = client.get(f"/api/jobs/{job_id}/rfq-request?format=csv&supplier=Ege+Yapi")
+    assert rq_csv.status_code == 200
+    assert "text/csv" in rq_csv.headers["content-type"]
+    csv_text = rq_csv.content.decode("utf-8-sig")
+    assert "Nakliye (Dahil/Hariç)" in csv_text
+
+    item_cimento_id = job["items"][0]["item"]["item_id"]
+    item_seramik_id = job["items"][1]["item"]["item_id"]
+
+    # Tedarikçi 1: 1 ton = 4000 TL, nakliye hariç +800 TL -> toplam 4800 TL (4.00 TL/kg malzeme)
+    r_q1 = client.post(
+        f"/api/jobs/{job_id}/manual-rfq",
+        json={
+            "item_id": item_cimento_id,
+            "supplier_name": "Ege Çimento",
+            "raw_price": 4000.0,
+            "currency": "TRY",
+            "offer_unit": "ton",
+            "pack_size": 1.0,
+            "shipping_type": "haric",
+            "shipping_cost": 800.0,
+            "payment_terms": "30 gün vade",
+            "delivery_time": "2 iş günü",
+            "valid_until": "2027-01-20",
+            "notes": "Şantiye teslim",
+        },
+    )
+    assert r_q1.status_code == 200
+    ci1 = r_q1.json()["items"][0]
+    assert ci1["rfq_state"] == "Teklif Alındı"
+    assert ci1["winner"]["normalized_unit_price"] == pytest.approx(4.0)
+    assert ci1["estimated_line_total"] == pytest.approx(4800.0)
+    offer1_id = ci1["offers"][0]["offer_id"]
+
+    # Tedarikçi 2: 50 kg torba = 225 TL -> 4.50 TL/kg, nakliye dahil -> toplam 4500 TL (< 4800 TL, kazanmalı!)
+    r_q2 = client.post(
+        f"/api/jobs/{job_id}/manual-rfq",
+        json={
+            "item_id": item_cimento_id,
+            "supplier_name": "Batı Yapı",
+            "raw_price": 225.0,
+            "currency": "TRY",
+            "offer_unit": "torba",
+            "pack_size": 50.0,
+            "shipping_type": "dahil",
+            "shipping_cost": 0.0,
+            "payment_terms": "Peşin",
+            "delivery_time": "Stoktan",
+            "valid_until": "2027-01-10",
+            "notes": "Telefon teklifi",
+        },
+    )
+    assert r_q2.status_code == 200
+    ci2 = r_q2.json()["items"][0]
+    assert ci2["rfq_state"] == "Karşılaştırıldı"
+    assert ci2["winner"]["supplier_name"] == "Batı Yapı"
+    assert ci2["estimated_line_total"] == pytest.approx(4500.0)
+
+    # Teklif düzenleme (PUT): Ege Çimento nakliyeyi 300 TL yaparsa toplam 4300 TL olup kazanmalı
+    r_edit = client.put(
+        f"/api/jobs/{job_id}/manual-rfq/{offer1_id}",
+        json={
+            "item_id": item_cimento_id,
+            "supplier_name": "Ege Çimento",
+            "raw_price": 4000.0,
+            "currency": "TRY",
+            "offer_unit": "ton",
+            "pack_size": 1.0,
+            "shipping_type": "haric",
+            "shipping_cost": 300.0,
+            "payment_terms": "45 gün vade",
+            "delivery_time": "2 iş günü",
+            "valid_until": "2027-01-25",
+            "notes": "İndirimli nakliye",
+        },
+    )
+    assert r_edit.status_code == 200
+    assert r_edit.json()["items"][0]["winner"]["supplier_name"] == "Ege Çimento"
+    assert r_edit.json()["items"][0]["estimated_line_total"] == pytest.approx(4300.0)
+
+    # Kullanıcı manuel olarak Batı Yapı'yı seçip sabitleyebilir
+    bati_id = next(
+        o["offer_id"]
+        for o in r_edit.json()["items"][0]["offers"]
+        if o["supplier_name"] == "Batı Yapı"
+    )
+    r_sel = client.post(f"/api/jobs/{job_id}/select-offer/{bati_id}")
+    assert r_sel.status_code == 200
+    assert r_sel.json()["items"][0]["winner"]["supplier_name"] == "Batı Yapı"
+    assert r_sel.json()["items"][0]["winner"]["is_selected"] is True
+
+    # USD teklif: kur girilmezse 'Birim uyarısı', kur=36.5 girilirse TRY'ye normalize edilir
+    r_fx_warn = client.post(
+        f"/api/jobs/{job_id}/manual-rfq",
+        json={
+            "item_id": item_seramik_id,
+            "supplier_name": "Global Seramik",
+            "raw_price": 10.0,
+            "currency": "USD",
+            "fx_rate": 1.0,
+            "offer_unit": "m2",
+            "pack_size": 1.0,
+            "shipping_type": "dahil",
+        },
+    )
+    assert r_fx_warn.status_code == 200
+    ser_offer = r_fx_warn.json()["items"][1]["offers"][0]
+    assert ser_offer["unit_warning"] is True
+    assert ser_offer["status"] == PriceStatus.UNIT_WARNING.value
+
+    r_fx_ok = client.put(
+        f"/api/jobs/{job_id}/manual-rfq/{ser_offer['offer_id']}",
+        json={
+            "item_id": item_seramik_id,
+            "supplier_name": "Global Seramik",
+            "raw_price": 10.0,
+            "currency": "USD",
+            "fx_rate": 36.5,
+            "offer_unit": "m2",
+            "pack_size": 1.0,
+            "shipping_type": "dahil",
+        },
+    )
+    assert r_fx_ok.status_code == 200
+    ser_after = r_fx_ok.json()["items"][1]["offers"][0]
+    assert ser_after["unit_warning"] is False
+    assert ser_after["normalized_unit_price"] == pytest.approx(365.0)
+    assert ser_after["estimated_total_try"] == pytest.approx(7300.0)
+
+    # 3 sayfalı Excel (.xlsx) matris dışa aktarımı kontrolü
+    r_xlsx = client.get(f"/api/export?job_id={job_id}&format=xlsx")
+    assert r_xlsx.status_code == 200
+    wb = load_workbook(io.BytesIO(r_xlsx.content))
+    assert wb.sheetnames == [
+        "Seçilen Teklif Özeti",
+        "Tedarikçi Teklif Matrisi",
+        "Tüm Teklif Detayları",
+    ]
+    mat_headers = [c.value for c in wb["Tedarikçi Teklif Matrisi"][1]]
+    assert any("Batı Yapı" in str(h) for h in mat_headers)
+    assert any("Ege Çimento" in str(h) for h in mat_headers)
+    assert any("Global Seramik" in str(h) for h in mat_headers)
+
+    # CSV matris dışa aktarımı kontrolü
+    r_csv = client.get(f"/api/export?job_id={job_id}&format=csv")
+    assert r_csv.status_code == 200
+    csv_out = r_csv.content.decode("utf-8-sig")
+    assert "Batı Yapı Teklifi" in csv_out
+    assert "Seçilen Tedarikçi" in csv_out

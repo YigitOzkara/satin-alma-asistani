@@ -26,11 +26,11 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
 class Settings(BaseModel):
     app_name: str = Field(
         default_factory=lambda: os.getenv(
-            "APP_NAME", "Yapı Malzemeleri Satın Alma Asistanı"
+            "APP_NAME", "Yapı Malzemeleri RFQ & Teklif Karşılaştırma Asistanı"
         )
     )
     demo_mode: bool = Field(
-        default_factory=lambda: _parse_bool(os.getenv("DEMO_MODE"), True)
+        default_factory=lambda: _parse_bool(os.getenv("DEMO_MODE"), False)
     )
     request_timeout_seconds: float = Field(
         default_factory=lambda: min(
