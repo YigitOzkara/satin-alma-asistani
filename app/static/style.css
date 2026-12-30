@@ -867,6 +867,80 @@ main.container {
   margin: 0 !important;
 }
 
+.btn-topbar {
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-topbar:hover {
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.alert-info {
+  background: var(--info-bg);
+  color: var(--navy);
+  border: 1px solid #93c5fd;
+  margin-bottom: 14px;
+}
+
+.recovery-inner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.text-info {
+  color: #0369a1 !important;
+}
+
+.badge-state-rfq-ready {
+  background: #e8f1fb;
+  color: #1e40af;
+  border: 1px solid #bfdbfe;
+}
+
+.pill-count {
+  font-size: 0.78rem;
+  opacity: 0.9;
+  font-weight: 500;
+}
+
+.bulk-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.bulk-table input,
+.bulk-table select {
+  padding: 4px 6px;
+  font-size: 0.8rem;
+}
+
+.import-summary {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+
+.row-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
 .conf-bar {
   display: flex;
   align-items: center;

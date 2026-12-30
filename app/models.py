@@ -22,7 +22,7 @@ class PriceStatus(str, Enum):
 
 
 class RFQItemState(str, Enum):
-    WAITING = "Teklif Bekleniyor"
+    WAITING = "RFQ Hazır / Teklif Bekleniyor"
     RECEIVED = "Teklif Alındı"
     COMPARED = "Karşılaştırıldı"
 
@@ -188,3 +188,53 @@ class JobDetailResponse(BaseModel):
     kpis: JobKPIs = Field(default_factory=JobKPIs)
     source_health: List[SourceHealthItem] = Field(default_factory=list)
     all_auto_unverified: bool = False
+
+
+class BulkQuotesRequest(BaseModel):
+    quotes: List[ManualRFQRequest] = Field(default_factory=list)
+    upsert_by_supplier: bool = True
+
+
+class QuoteImportPreviewRow(BaseModel):
+    row_num: int
+    status: str  # matched | warning | error | skipped
+    raw_code: str = ""
+    raw_name: str = ""
+    matched_item_id: Optional[str] = None
+    matched_item_name: str = ""
+    supplier_name: str = ""
+    raw_price: Optional[float] = None
+    currency: str = "TRY"
+    fx_rate: float = 1.0
+    offer_unit: str = ""
+    pack_size: float = 1.0
+    shipping_type: str = "dahil"
+    shipping_cost: float = 0.0
+    payment_terms: str = ""
+    delivery_time: str = ""
+    valid_until: str = ""
+    notes: str = ""
+    normalized_unit_price: Optional[float] = None
+    normalized_unit: Optional[str] = None
+    message: str = ""
+
+
+class QuoteImportResponse(BaseModel):
+    committed: bool = False
+    matched_count: int = 0
+    warning_count: int = 0
+    error_count: int = 0
+    skipped_count: int = 0
+    rows: List[QuoteImportPreviewRow] = Field(default_factory=list)
+    job: Optional[JobDetailResponse] = None
+
+
+class JobBackupPayload(BaseModel):
+    backup_version: str = "1.0"
+    exported_at: str
+    filename_masked: str
+    file_ext: str = ".xlsx"
+    status: str = "COMPARED"
+    warnings: List[str] = Field(default_factory=list)
+    items: List[MaterialItem] = Field(default_factory=list)
+    offers: List[OfferResult] = Field(default_factory=list)

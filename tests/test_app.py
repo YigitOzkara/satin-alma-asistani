@@ -674,7 +674,7 @@ def test_rfq_request_generator_and_full_supplier_workflow():
     assert r.status_code == 200
     job = r.json()
     job_id = job["job_id"]
-    assert job["items"][0]["rfq_state"] == "Teklif Bekleniyor"
+    assert job["items"][0]["rfq_state"] == "RFQ Hazır / Teklif Bekleniyor"
     assert job["kpis"]["waiting_items"] == 2
 
     # RFQ talep listesi üretimi (json, txt, csv)
@@ -693,7 +693,7 @@ def test_rfq_request_generator_and_full_supplier_workflow():
     assert rq_csv.status_code == 200
     assert "text/csv" in rq_csv.headers["content-type"]
     csv_text = rq_csv.content.decode("utf-8-sig")
-    assert "Nakliye (Dahil/Hariç)" in csv_text
+    assert "Nakliye Durumu" in csv_text
 
     item_cimento_id = job["items"][0]["item"]["item_id"]
     item_seramik_id = job["items"][1]["item"]["item_id"]
@@ -818,19 +818,28 @@ def test_rfq_request_generator_and_full_supplier_workflow():
     assert ser_after["normalized_unit_price"] == pytest.approx(365.0)
     assert ser_after["estimated_total_try"] == pytest.approx(7300.0)
 
-    # 3 sayfalı Excel (.xlsx) matris dışa aktarımı kontrolü
+    # 3 sayfalı formüllü Excel (.xlsx) kontrolü
     r_xlsx = client.get(f"/api/export?job_id={job_id}&format=xlsx")
     assert r_xlsx.status_code == 200
-    wb = load_workbook(io.BytesIO(r_xlsx.content))
+    wb = load_workbook(io.BytesIO(r_xlsx.content), data_only=False)
     assert wb.sheetnames == [
-        "Seçilen Teklif Özeti",
-        "Tedarikçi Teklif Matrisi",
-        "Tüm Teklif Detayları",
+        "Karsilastirma",
+        "Ozet_ve_RFQ",
+        "Teklif_Sablonu",
     ]
-    mat_headers = [c.value for c in wb["Tedarikçi Teklif Matrisi"][1]]
-    assert any("Batı Yapı" in str(h) for h in mat_headers)
-    assert any("Ege Çimento" in str(h) for h in mat_headers)
-    assert any("Global Seramik" in str(h) for h in mat_headers)
+    ws1 = wb["Karsilastirma"]
+    headers1 = [c.value for c in ws1[1]]
+    assert "Batı Yapı" in headers1
+    assert "Ege Çimento" in headers1
+    assert "Global Seramik" in headers1
+    row2_formulas = " ".join(str(c.value or "") for c in ws1[2])
+    for fn in ("=IFERROR(", "MIN(", "MAX(", "AVERAGE(", "IF("):
+        assert fn in row2_formulas, f"Formül eksik: {fn}"
+
+    ws2 = wb["Ozet_ve_RFQ"]
+    ozet_formulas = " ".join(str(c.value or "") for c in ws2["B"])
+    assert "=IFERROR(SUM(" in ozet_formulas
+    assert "=IFERROR(B5-B4,0)" in ozet_formulas
 
     # CSV matris dışa aktarımı kontrolü
     r_csv = client.get(f"/api/export?job_id={job_id}&format=csv")
@@ -838,3 +847,169 @@ def test_rfq_request_generator_and_full_supplier_workflow():
     csv_out = r_csv.content.decode("utf-8-sig")
     assert "Batı Yapı Teklifi" in csv_out
     assert "Seçilen Tedarikçi" in csv_out
+
+
+def test_optional_row_web_check_and_selected_rfq_text():
+    settings.demo_mode = False
+    r = client.post(
+        "/api/upload",
+        files={
+            "file": (
+                "beton.csv",
+                "Malzeme Adı;Miktar;Birim\nkum 0.3 mm;10;ton\nhazır beton;25;m2\ndemir;500;kg\n".encode("utf-8"),
+                "text/csv",
+            )
+        },
+    )
+    job = r.json()
+    job_id = job["job_id"]
+    kum_id = job["items"][0]["item"]["item_id"]
+    beton_id = job["items"][1]["item"]["item_id"]
+
+    # Seçili satırlar için RFQ metni
+    r_sel_rfq = client.get(f"/api/jobs/{job_id}/rfq-request?format=json&item_ids={kum_id}")
+    assert r_sel_rfq.status_code == 200
+    txt = r_sel_rfq.json()["text"]
+    assert "kum 0.3 mm" in txt
+    assert "hazır beton" not in txt
+
+    # Tekil kalem opsiyonel web kontrolü boş sonuçta sakin 'RFQ Hazır / Teklif Bekleniyor' döndürür
+    with patch(
+        "app.connectors.base.BaseConnector._fetch_html",
+        new=AsyncMock(return_value="<html><body><div>Sonuç yok</div></body></html>"),
+    ):
+        rw = client.post(f"/api/jobs/{job_id}/items/{beton_id}/web-check", json={"use_cache": False})
+        assert rw.status_code == 200
+        body = rw.json()
+        assert body["found_count"] == 0
+        assert "RFQ Hazır / Teklif Bekleniyor" in body["message"]
+        beton_item = next(ic for ic in body["job"]["items"] if ic["item"]["item_id"] == beton_id)
+        assert beton_item["rfq_state"] == "RFQ Hazır / Teklif Bekleniyor"
+        assert beton_item["offers"] == []  # Kırmızı gürültü satırı kaydedilmez
+
+
+def test_bulk_quotes_template_import_and_backup_restore(tmp_path):
+    import io
+    from openpyxl import load_workbook
+
+    settings.demo_mode = False
+    r = client.post(
+        "/api/upload",
+        files={
+            "file": (
+                "import_list.csv",
+                "Malzeme Adı;Miktar;Birim\nPortland Çimento;100;kg\nGranit Seramik;10;m2\n".encode("utf-8"),
+                "text/csv",
+            )
+        },
+    )
+    job = r.json()
+    job_id = job["job_id"]
+    it1, it2 = job["items"][0]["item"]["item_id"], job["items"][1]["item"]["item_id"]
+
+    # Toplu teklif girişi (tek ekran)
+    r_bulk = client.post(
+        f"/api/jobs/{job_id}/quotes/bulk",
+        json={
+            "quotes": [
+                {
+                    "item_id": it1,
+                    "supplier_name": "Anadolu Yapı",
+                    "raw_price": 5.2,
+                    "currency": "TRY",
+                    "offer_unit": "kg",
+                    "shipping_type": "dahil",
+                    "payment_terms": "30 gün",
+                    "delivery_time": "2 gün",
+                },
+                {
+                    "item_id": it2,
+                    "supplier_name": "Anadolu Yapı",
+                    "raw_price": 380.0,
+                    "currency": "TRY",
+                    "offer_unit": "m2",
+                    "shipping_type": "dahil",
+                },
+            ]
+        },
+    )
+    assert r_bulk.status_code == 200
+    assert r_bulk.json()["kpis"]["quoted_items"] == 2
+
+    # Export -> Teklif_Sablonu doldur -> Preview (confirm=false) -> Commit (confirm=true)
+    r_xlsx = client.get(f"/api/export?job_id={job_id}&format=xlsx")
+    wb = load_workbook(io.BytesIO(r_xlsx.content))
+    ws_tpl = wb["Teklif_Sablonu"]
+    # Satır 2: Geçerli teklif (daha ucuz!)
+    ws_tpl.cell(row=2, column=6, value="Ege Tedarik")
+    ws_tpl.cell(row=2, column=7, value=4.8)
+    ws_tpl.cell(row=2, column=14, value="Peşin")
+    # Satır 3: Birim uyarılı teklif (m2 yerine kova, paket içeriği belirsiz)
+    ws_tpl.cell(row=3, column=6, value="Ege Tedarik")
+    ws_tpl.cell(row=3, column=7, value=1200)
+    ws_tpl.cell(row=3, column=10, value="kova")
+    # Satır 4: Eşleşmeyen hatalı satır
+    ws_tpl.append(["K-999", "Olmayan Ürün XYZ", "", 1, "adet", "Ege Tedarik", 99, "TRY", 1, "adet", 1, "Dahil", 0, "", "", "", ""])
+
+    filled_buf = io.BytesIO()
+    wb.save(filled_buf)
+    filled_bytes = filled_buf.getvalue()
+
+    # Önizleme (kaydetmez)
+    r_prev = client.post(
+        f"/api/jobs/{job_id}/quotes/import?confirm=false",
+        files={"file": ("dolu_sablon.xlsx", filled_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_prev.status_code == 200
+    prev = r_prev.json()
+    assert prev["committed"] is False
+    assert prev["matched_count"] == 1
+    assert prev["warning_count"] == 1
+    assert prev["error_count"] == 1
+
+    # Onayla (kaydeder ve karşılaştırmayı günceller)
+    r_conf = client.post(
+        f"/api/jobs/{job_id}/quotes/import?confirm=true",
+        files={"file": ("dolu_sablon.xlsx", filled_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_conf.status_code == 200
+    conf = r_conf.json()
+    assert conf["committed"] is True
+    assert conf["job"]["items"][0]["winner"]["supplier_name"] == "Ege Tedarik"
+    assert conf["job"]["items"][0]["rfq_state"] == "Karşılaştırıldı"
+
+    # CSV teklif şablonu import testi
+    csv_tpl = "Kalem Kodu;Malzeme Adı;Tedarikçi Adı;Birim Fiyat;Para Birimi;Teklif Birimi;Nakliye Durumu\nK-001;Portland Çimento;Hızlı Nalbur;4.5;TRY;kg;Dahil\n".encode("utf-8-sig")
+    r_csv_imp = client.post(
+        f"/api/jobs/{job_id}/quotes/import?confirm=true",
+        files={"file": ("teklif.csv", csv_tpl, "text/csv")},
+    )
+    assert r_csv_imp.status_code == 200
+    assert r_csv_imp.json()["matched_count"] == 1
+    assert r_csv_imp.json()["job"]["items"][0]["winner"]["supplier_name"] == "Hızlı Nalbur"
+
+    # JSON yedek indir -> DB sıfırla -> geri yükle
+    r_bak = client.get(f"/api/jobs/{job_id}/backup")
+    assert r_bak.status_code == 200
+    bak_bytes = r_bak.content
+
+    reset_db(str(tmp_path / "fresh_after_restart.db"))
+    assert client.get(f"/api/jobs/{job_id}").status_code == 404
+
+    r_res = client.post(
+        "/api/jobs/restore",
+        files={"file": ("oturum_yedek.json", bak_bytes, "application/json")},
+    )
+    assert r_res.status_code == 200
+    restored = r_res.json()
+    assert restored["kpis"]["total_items"] == 2
+    assert restored["items"][0]["winner"]["supplier_name"] == "Hızlı Nalbur"
+
+    # XLSX yedeğinden geri yükleme testi
+    r_xlsx_final = client.get(f"/api/export?job_id={restored['job_id']}&format=xlsx")
+    r_res_xlsx = client.post(
+        "/api/jobs/restore",
+        files={"file": ("yedek.xlsx", r_xlsx_final.content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_res_xlsx.status_code == 200
+    assert r_res_xlsx.json()["kpis"]["total_items"] == 2

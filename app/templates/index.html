@@ -13,7 +13,7 @@
         <div class="brand-icon">RFQ</div>
         <div>
           <h1>{{ app_name }}</h1>
-          <p class="subtitle">Keşif Listesi → Tedarikçi RFQ Talebi → Teklif Girişi &amp; Yan Yana Kıyaslama</p>
+          <p class="subtitle">Keşif Listesi → RFQ Talebi → Toplu/Şablon Teklif İçe Aktarma → Formüllü Excel Matrisi</p>
         </div>
       </div>
 
@@ -21,6 +21,9 @@
         <span class="mode-badge {% if demo_mode %}mode-demo{% else %}mode-live{% endif %}" id="modeBadge">
           {% if demo_mode %}DEMO MODU{% else %}RFQ &amp; TEKLİF MODU{% endif %}
         </span>
+        <button type="button" class="btn-topbar" id="backupDownloadBtn" title="Oturumu JSON yedek olarak indir">Yedek İndir</button>
+        <button type="button" class="btn-topbar" id="backupRestoreBtn" title="JSON veya XLSX yedeğinden oturum geri yükle">Geri Yükle</button>
+        <input type="file" id="backupFileInput" accept=".json,.xlsx" hidden />
         <select id="recentJobsSelect" class="select-compact" title="Önceki İşler">
           <option value="">Geçmiş iş seçin...</option>
         </select>
@@ -29,13 +32,24 @@
   </header>
 
   <main class="container">
+    <!-- Render Free uyku/restart kurtarma bandı -->
+    <div id="recoveryBanner" class="alert alert-info hidden">
+      <div class="recovery-inner">
+        <span>Tarayıcı hafızasında kaydedilmiş önceki bir RFQ oturumu bulundu.</span>
+        <div class="header-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="restoreFromLocalBtn">Son Oturumu Geri Yükle</button>
+          <button type="button" class="btn btn-outline btn-sm" id="dismissRecoveryBtn">Kapat</button>
+        </div>
+      </div>
+    </div>
+
     <!-- Durum Akışı -->
     <section class="stepper card">
       <div class="step" data-step="PARSED" id="stepParsed">
         <span class="step-num">1</span>
         <div>
           <strong>KEŞİF &amp; LİSTE</strong>
-          <small>Dosya Okuma &amp; Düzenleme</small>
+          <small>Dosya Okuma &amp; Seçim</small>
         </div>
       </div>
       <div class="step-arrow">→</div>
@@ -43,15 +57,15 @@
         <span class="step-num">2</span>
         <div>
           <strong>RFQ &amp; TEKLİFLER</strong>
-          <small>Talep Üretimi &amp; Yan Yana Kıyas</small>
+          <small>Talep, Toplu Giriş &amp; Şablon Import</small>
         </div>
       </div>
       <div class="step-arrow">→</div>
       <div class="step" data-step="EXPORTED" id="stepExported">
         <span class="step-num">3</span>
         <div>
-          <strong>KARAR &amp; RAPOR</strong>
-          <small>Teklif Matrisi Dışa Aktarım</small>
+          <strong>FORMÜLLÜ RAPOR</strong>
+          <small>Excel Karşılaştırma &amp; Yedek</small>
         </div>
       </div>
       <div class="job-meta" id="jobMeta">Aktif iş yok</div>
@@ -81,10 +95,10 @@
       <div id="warningsBox" class="alert alert-warning hidden"></div>
     </section>
 
-    <!-- 2. Önizleme, Düzenleme ve RFQ Talep Üretici -->
+    <!-- 2. Önizleme, RFQ Üretici, Toplu Giriş & Şablon Import -->
     <section class="card hidden" id="previewSection">
       <div class="section-header">
-        <h2>2. Malzeme Listesi &amp; RFQ Talep Üretici</h2>
+        <h2>2. Malzeme Listesi &amp; RFQ Araçları</h2>
         <div class="header-actions">
           <button type="button" class="btn btn-outline btn-sm" id="addRowBtn">+ Satır Ekle</button>
           <button type="button" class="btn btn-secondary btn-sm" id="saveItemsBtn">Listeyi Kaydet</button>
@@ -95,13 +109,14 @@
         <table class="data-table" id="previewTable">
           <thead>
             <tr>
-              <th style="width: 48px;">#</th>
+              <th style="width: 36px;"><input type="checkbox" id="selectAllRowsCb" title="Tümünü seç" /></th>
+              <th style="width: 68px;">Kod</th>
               <th>Malzeme Adı</th>
               <th>Marka / Özellik</th>
-              <th style="width: 110px;">Miktar</th>
-              <th style="width: 130px;">Birim</th>
+              <th style="width: 105px;">Miktar</th>
+              <th style="width: 120px;">Birim</th>
               <th>Not</th>
-              <th style="width: 72px;">İşlem</th>
+              <th style="width: 64px;">İşlem</th>
             </tr>
           </thead>
           <tbody id="previewBody"></tbody>
@@ -110,14 +125,17 @@
 
       <div class="rfq-primary-actions">
         <button type="button" class="btn btn-primary" id="toggleRfqGenBtn">
-          RFQ Talep Listesi Üret (Metin / CSV / TXT)
+          WhatsApp / E-posta RFQ Metni <span id="selectedCountBadge" class="pill-count"></span>
         </button>
-        <button type="button" class="btn btn-success" id="topAddQuoteBtn">
-          + Tedarikçi Teklifi Gir
+        <button type="button" class="btn btn-success" id="toggleBulkQuoteBtn">
+          + Toplu Teklif Girişi (Tek Ekran)
+        </button>
+        <button type="button" class="btn btn-secondary" id="toggleImportBtn">
+          Teklif Şablonu İçe Aktar (.xlsx/.csv)
         </button>
       </div>
 
-      <!-- Tedarikçi Bazlı RFQ Talep Üretici Paneli -->
+      <!-- A) RFQ Talep Üretici Paneli -->
       <div id="rfqGeneratorBox" class="rfq-gen-box hidden">
         <div class="rfq-gen-grid">
           <label>
@@ -139,43 +157,118 @@
         </div>
         <div class="rfq-gen-buttons">
           <button type="button" class="btn btn-secondary btn-sm" id="refreshRfqTextBtn">Metni Güncelle</button>
-          <button type="button" class="btn btn-primary btn-sm" id="copyRfqTextBtn">Panoya Kopyala</button>
+          <button type="button" class="btn btn-primary btn-sm" id="copyRfqTextBtn">Panoya Kopyala (WhatsApp / E-posta)</button>
           <button type="button" class="btn btn-outline btn-sm" id="downloadRfqTxtBtn">TXT İndir</button>
-          <button type="button" class="btn btn-outline btn-sm" id="downloadRfqCsvBtn">Tedarikçi Şablonu (.csv) İndir</button>
+          <button type="button" class="btn btn-outline btn-sm" id="downloadRfqCsvBtn">Boş Teklif Şablonu (.csv)</button>
         </div>
-        <textarea id="rfqGenOutput" class="rfq-textarea" rows="10" readonly placeholder="RFQ talep metni burada oluşturulacak..."></textarea>
+        <textarea id="rfqGenOutput" class="rfq-textarea" rows="9" readonly placeholder="RFQ talep metni burada oluşturulacak..."></textarea>
       </div>
 
-      <!-- Opsiyonel Açık Web Referans Fiyat Kontrolü -->
-      <details class="ref-drawer" id="refDrawer">
-        <summary>Opsiyonel: Açık Web Kaynaklarından Referans Fiyat Kontrolü</summary>
-        <div class="ref-drawer-body">
-          <p class="muted" style="margin-top:0">
-            Yapı malzemesi tedarikçilerinin çoğu teklifle (RFQ) çalışır. Bu alan sadece açık fiyat sunan kaynaklardan referans karşılaştırma almak içindir; zorunlu değildir.
-          </p>
-          <div class="compare-toolbar" style="border-top:none; padding-top:4px; margin-top:4px;">
-            <div class="source-list">
-              {% for src in sources %}
-              <label class="checkbox-pill {% if not src.enabled %}checkbox-pill-disabled{% endif %}" title="{{ src.disabled_reason if not src.enabled else src.category_note }}">
-                <input type="checkbox" class="source-checkbox" value="{{ src.source_key }}" {% if src.enabled %}checked{% else %}disabled{% endif %} />
-                <span>{{ src.source_name }}{% if not src.enabled %} <small>(Kapalı)</small>{% endif %}</span>
-              </label>
-              {% endfor %}
-            </div>
-            <button type="button" class="btn btn-outline btn-sm" id="compareBtn">
-              Referans Fiyatları Çek
-            </button>
+      <!-- B) Tek Ekran Toplu Teklif Girişi Paneli -->
+      <div id="bulkQuotePanel" class="rfq-gen-box hidden">
+        <div class="bulk-header">
+          <div>
+            <strong>Toplu Teklif Girişi (Tek Ekran)</strong>
+            <span class="muted"> — Bir tedarikçinin fiyatlarını tek seferde girin; boş fiyatlı satırlar atlanır.</span>
           </div>
+          <button type="button" class="btn btn-outline btn-sm" id="applyBulkDefaultsBtn">Varsayılanları Tüm Satırlara Uygula</button>
         </div>
-      </details>
+        <div class="rfq-gen-grid">
+          <label>
+            Tedarikçi Adı *
+            <input type="text" id="bulkSupplier" placeholder="Örn: Anadolu Yapı A.Ş." />
+          </label>
+          <label>
+            Nakliye Durumu
+            <select id="bulkShipType">
+              <option value="dahil">Nakliye Dahil</option>
+              <option value="haric">Nakliye Hariç</option>
+              <option value="belirtilmedi">Belirtilmedi</option>
+            </select>
+          </label>
+          <label>
+            Vade / Ödeme
+            <input type="text" id="bulkPayment" placeholder="Örn: 30 gün vade" />
+          </label>
+          <label>
+            Teslim Süresi
+            <input type="text" id="bulkDelivery" placeholder="Örn: 3 iş günü" />
+          </label>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table bulk-table">
+            <thead>
+              <tr>
+                <th style="width: 68px;">Kod</th>
+                <th>Malzeme</th>
+                <th style="width: 110px;">Birim Fiyat</th>
+                <th style="width: 96px;">Birim</th>
+                <th style="width: 120px;">Nakliye</th>
+                <th style="width: 125px;">Vade</th>
+                <th style="width: 110px;">Teslim</th>
+                <th>Not</th>
+                <th style="width: 48px;" title="Üst satırın ticari şartlarını kopyala">↓</th>
+              </tr>
+            </thead>
+            <tbody id="bulkQuoteBody"></tbody>
+          </table>
+        </div>
+        <div class="rfq-gen-buttons" style="margin-top:10px; justify-content:flex-end;">
+          <button type="button" class="btn btn-outline btn-sm" id="closeBulkPanelBtn">Kapat</button>
+          <button type="button" class="btn btn-success btn-sm" id="saveBulkQuotesBtn">Toplu Teklifleri Kaydet</button>
+        </div>
+      </div>
+
+      <!-- C) Teklif Şablonu Geri İçe Aktarma (Import) Paneli -->
+      <div id="importTemplatePanel" class="rfq-gen-box hidden">
+        <div class="bulk-header">
+          <div>
+            <strong>Teklif Şablonu İçe Aktar (.xlsx / .csv)</strong>
+            <span class="muted"> — Dışa aktardığınız <code>Teklif_Sablonu</code> sayfasını doldurup geri yükleyin.</span>
+          </div>
+          <button type="button" class="btn btn-outline btn-sm" id="downloadXlsxTplBtn">Boş Excel Şablonu İndir</button>
+        </div>
+        <div class="rfq-gen-grid">
+          <label>
+            Varsayılan Tedarikçi Adı (dosyada boşsa kullanılır)
+            <input type="text" id="importDefaultSupplier" placeholder="Örn: Ege Tedarik" />
+          </label>
+          <label>
+            Doldurulmuş Şablon Dosyası (.xlsx veya .csv)
+            <input type="file" id="importQuoteFileInput" accept=".xlsx,.csv" />
+          </label>
+        </div>
+        <div class="rfq-gen-buttons">
+          <button type="button" class="btn btn-secondary btn-sm" id="previewImportBtn">Yükle ve Önizle</button>
+          <button type="button" class="btn btn-success btn-sm hidden" id="confirmImportBtn">Onayla ve Karşılaştırmaya Uygula</button>
+        </div>
+        <div id="importSummaryBadges" class="import-summary hidden"></div>
+        <div id="importPreviewWrap" class="table-wrap hidden">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Satır</th>
+                <th>Durum</th>
+                <th>Eşleşen Kalem</th>
+                <th>Tedarikçi</th>
+                <th>Fiyat</th>
+                <th>Normalize</th>
+                <th>Nakliye / Vade / Teslim</th>
+                <th>Açıklama</th>
+              </tr>
+            </thead>
+            <tbody id="importPreviewBody"></tbody>
+          </table>
+        </div>
+      </div>
     </section>
 
     <!-- 3. Tedarikçi Teklifleri ve Yan Yana Karşılaştırma -->
     <section class="card hidden" id="resultsSection">
       <div class="section-header">
-        <h2>3. Tedarikçi Teklifleri &amp; Yan Yana Maliyet Kıyaslaması</h2>
+        <h2>3. Teklif Karşılaştırma &amp; Formüllü Excel Raporu</h2>
         <div class="header-actions">
-          <button type="button" class="btn btn-success btn-sm" id="exportXlsxBtn">Teklif Matrisi (.xlsx) İndir</button>
+          <button type="button" class="btn btn-success btn-sm" id="exportXlsxBtn">Formüllü Excel (.xlsx) İndir</button>
           <button type="button" class="btn btn-outline btn-sm" id="exportCsvBtn">Matris (.csv) İndir</button>
         </div>
       </div>
@@ -186,8 +279,8 @@
           <strong class="kpi-value" id="kpiTotalItems">0</strong>
         </div>
         <div class="kpi-card">
-          <span class="kpi-label">Teklif Bekleyen</span>
-          <strong class="kpi-value text-warn" id="kpiWaitingItems">0</strong>
+          <span class="kpi-label">RFQ Hazır / Teklif Bekleyen</span>
+          <strong class="kpi-value text-info" id="kpiWaitingItems">0</strong>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">Teklif Alınan / Karşılaştırılan</span>
@@ -199,18 +292,18 @@
         </div>
       </div>
 
-      <div id="sourceHealthBar" class="source-health-bar hidden"></div>
-
       <div class="rule-note">
-        <strong>Kıyaslama Kuralı:</strong> Dövizli teklifler TL kuruna, farklı birimler (<code>ton → kg</code>, <code>torba → kg</code>, <code>kutu → m2</code>) talep birimine normalize edilir.
-        En uygun teklif <strong>toplam maliyet (malzeme + hariçse nakliye)</strong> üzerinden öne çıkarılır; istediğiniz teklifi <strong>Seç</strong> butonuyla sabitleyebilirsiniz.
+        <strong>Excel Rapor Yapısı:</strong> İndirilen <code>.xlsx</code> dosyası 3 sayfadır:
+        <code>Karsilastirma</code> (<code>MIN</code>, <code>MAX</code>, <code>AVERAGE</code>, <code>IF</code>, <code>IFERROR</code> formüllü),
+        <code>Ozet_ve_RFQ</code> (tasarruf/fark, kazanılan kalem sayısı ve kopyalanabilir RFQ metni) ve
+        <code>Teklif_Sablonu</code> (doldurulup tekrar içe aktarılabilir).
       </div>
 
       <div id="comparisonList" class="comparison-list"></div>
     </section>
   </main>
 
-  <!-- Tedarikçi Teklifi Ekle / Düzenle Modal -->
+  <!-- Tedarikçi Teklifi Ekle / Düzenle / Kopyala Modal -->
   <div class="modal-backdrop hidden" id="rfqModal">
     <div class="modal modal-lg">
       <div class="modal-header">
@@ -298,7 +391,7 @@
 
         <label class="full-width">
           Notlar / Açıklama
-          <textarea id="rfqNotes" rows="2" placeholder="KDV, marka eşdeğeri, e-posta/telefon teklif notu..."></textarea>
+          <textarea id="rfqNotes" rows="2" placeholder="KDV, marka eşdeğeri, telefon/WhatsApp teklif notu..."></textarea>
         </label>
 
         <label class="inline-check" id="rfqNextWrap">
@@ -316,7 +409,7 @@
 
   <footer class="footer">
     <div class="container muted">
-      {{ app_name }} • FastAPI + SQLite • Hassas veriler loglarda otomatik maskelenir.
+      {{ app_name }} • FastAPI + SQLite • Yedekleme &amp; Tarayıcı Hafızası Korumalı
     </div>
   </footer>
 

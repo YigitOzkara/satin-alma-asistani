@@ -5,31 +5,34 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from openpyxl import Workbook
-from openpyxl.styles import Alignment, Font, PatternFill
 
-from app.cache.db import get_db
+from app.cache.db import get_db, now_utc_iso
 from app.config import BASE_DIR, logger, mask_filename, settings
 from app.connectors.manual_rfq import build_manual_offer
 from app.connectors.registry import get_connector_metadata, get_connectors_by_keys
 from app.core.comparator import evaluate_item_offers
+from app.core.excel_exporter import build_export_csv, build_export_xlsx
 from app.core.normalizer import fold_tr
 from app.models import (
+    BulkQuotesRequest,
     CompareRequest,
     ItemComparisonResponse,
+    JobBackupPayload,
     JobDetailResponse,
     JobKPIs,
     JobStatus,
     ManualRFQRequest,
     OfferResult,
     PriceStatus,
+    QuoteImportResponse,
     RFQItemState,
     SourceHealthItem,
     UpdateItemsRequest,
@@ -37,22 +40,13 @@ from app.models import (
 from app.parsers.docx_parser import parse_docx
 from app.parsers.excel_parser import parse_excel_or_csv
 from app.parsers.pdf_parser import parse_pdf
+from app.parsers.quote_importer import extract_backup_from_xlsx, parse_quote_import_file
 
 APP_DIR = Path(__file__).resolve().parent
 
-app = FastAPI(title=settings.app_name, version="2.0.0")
+app = FastAPI(title=settings.app_name, version="3.0.0")
 app.mount("/static", StaticFiles(directory=str(APP_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(APP_DIR / "templates"))
-
-
-def _shipping_label(o: OfferResult) -> str:
-    if o.shipping_type == "dahil":
-        return "Nakliye Dahil"
-    if o.shipping_type == "haric":
-        if o.shipping_cost and o.shipping_cost > 0:
-            return f"Hariç (+{o.shipping_cost:.2f} TL)"
-        return "Nakliye Hariç (tutar belirtilmedi)"
-    return "Belirtilmedi"
 
 
 def _build_rfq_request_text(
@@ -65,40 +59,32 @@ def _build_rfq_request_text(
 ) -> str:
     lines: List[str] = []
     lines.append(f"TEKLİF İSTEME FORMU (RFQ) — Ref: {job_id}")
-    lines.append("=" * 60)
+    lines.append("=" * 56)
     if supplier.strip():
         lines.append(f"Sayın Yetkili ({supplier.strip()}),")
     else:
         lines.append("Sayın Yetkili,")
     lines.append("")
     lines.append(
-        "Aşağıda listelenen yapı malzemeleri için fiyat ve ticari koşulları içeren "
-        "güncel teklifinizi paylaşmanızı rica ederiz."
+        "Aşağıdaki yapı malzemeleri için güncel birim fiyat ve ticari koşullarınızı paylaşmanızı rica ederiz:"
     )
     if delivery_location.strip():
         lines.append(f"Teslim Yeri: {delivery_location.strip()}")
     if deadline.strip():
         lines.append(f"Son Teklif Tarihi: {deadline.strip()}")
     lines.append("")
-    lines.append("MALZEME LİSTESİ:")
-    lines.append("-" * 60)
     for it in items:
-        spec = f" | Özellik: {it.brand_spec}" if it.brand_spec else ""
-        item_note = f" | Not: {it.notes}" if it.notes else ""
-        lines.append(
-            f"{it.row_index}. {it.raw_name} — {it.quantity:g} {it.unit}{spec}{item_note}"
-        )
-    lines.append("-" * 60)
-    lines.append("TEKLİFİNİZDE BELİRTİLMESİ RİCA OLUNAN BİLGİLER:")
-    lines.append("- Birim / paket fiyatı ve para birimi (TRY / USD / EUR)")
-    lines.append("- Satış birimi ve paket içeriği (ör. 50 kg torba, 1,44 m2 kutu)")
-    lines.append("- Nakliye durumu (Dahil / Hariç — hariçse yaklaşık nakliye tutarı)")
-    lines.append("- Ödeme vadesi / koşulları")
-    lines.append("- Teslim süresi / stok durumu")
-    lines.append("- Teklif geçerlilik tarihi")
+        code = f"K-{it.row_index:03d}"
+        spec = f" ({it.brand_spec})" if it.brand_spec else ""
+        item_note = f" [Not: {it.notes}]" if it.notes else ""
+        lines.append(f"- {code} | {it.raw_name}{spec} — {it.quantity:g} {it.unit}{item_note}")
+    lines.append("")
+    lines.append("Teklifte belirtilmesini rica ettiğimiz bilgiler:")
+    lines.append("• Birim fiyat ve para birimi (TRY/USD/EUR)")
+    lines.append("• Nakliye durumu (Dahil / Hariç — hariçse tutarı)")
+    lines.append("• Ödeme vadesi, teslim süresi ve teklif geçerlilik tarihi")
     if note.strip():
-        lines.append("")
-        lines.append(f"Ek Not: {note.strip()}")
+        lines.append(f"• Ek Not: {note.strip()}")
     lines.append("")
     lines.append("İyi çalışmalar dileriz.")
     return "\n".join(lines)
@@ -200,7 +186,6 @@ def _build_job_detail(job_id: str) -> JobDetailResponse:
         manual_offers=manual_offers,
     )
 
-    # Opsiyonel web kaynak sağlık özeti
     auto_offers_by_source: Dict[str, List[OfferResult]] = {}
     auto_verified_total = 0
     for offer in all_offers:
@@ -317,6 +302,40 @@ def _dispatch_parse(file_bytes: bytes, file_ext: str):
         status_code=400,
         detail=f"Desteklenmeyen dosya uzantısı: {ext}. İzin verilenler: {', '.join(sorted(settings.allowed_extensions))}",
     )
+
+
+async def _fetch_web_offer_with_cache(connector, item, use_cache: bool) -> OfferResult:
+    db = get_db()
+    query_norm = fold_tr(f"{item.raw_name} {item.brand_spec} {item.unit}")
+    mode_tag = "demo" if settings.demo_mode else "live"
+    cache_key_query = f"{mode_tag}:{query_norm}"
+
+    if use_cache and settings.cache_ttl_seconds > 0:
+        cached = db.get_cached_offer(connector.source_key, cache_key_query)
+        if cached is not None:
+            return cached
+
+    offer = await connector.search(item, demo_mode=settings.demo_mode)
+
+    if use_cache:
+        if offer.status != PriceStatus.UNVERIFIED.value and settings.cache_ttl_seconds > 0:
+            db.set_cached_offer(
+                connector.source_key,
+                cache_key_query,
+                offer,
+                ttl_seconds=settings.cache_ttl_seconds,
+            )
+        elif (
+            offer.status == PriceStatus.UNVERIFIED.value
+            and settings.negative_cache_ttl_seconds > 0
+        ):
+            db.set_cached_offer(
+                connector.source_key,
+                cache_key_query,
+                offer,
+                ttl_seconds=settings.negative_cache_ttl_seconds,
+            )
+    return offer
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -453,11 +472,17 @@ async def generate_rfq_request(
     delivery_location: str = Query(default=""),
     deadline: str = Query(default=""),
     note: str = Query(default=""),
+    item_ids: str = Query(default=""),
 ):
     db = get_db()
     if not db.get_job(job_id):
         raise HTTPException(status_code=404, detail="İş kaydı bulunamadı.")
     items = db.get_job_items(job_id)
+    if item_ids.strip():
+        wanted = {x.strip() for x in item_ids.split(",") if x.strip()}
+        filtered = [it for it in items if it.item_id in wanted]
+        if filtered:
+            items = filtered
     if not items:
         raise HTTPException(status_code=400, detail="RFQ talep listesi için kalem bulunamadı.")
 
@@ -466,45 +491,45 @@ async def generate_rfq_request(
         writer = csv.writer(buf, delimiter=";")
         writer.writerow(
             [
-                "Sıra",
+                "Kalem Kodu",
                 "Malzeme Adı",
                 "Marka / Özellik",
-                "Miktar",
-                "Birim",
-                "Kalem Notu",
+                "Talep Miktarı",
+                "Talep Birimi",
                 "Tedarikçi Adı",
-                "Birim / Paket Fiyatı",
-                "Para Birimi (TRY/USD/EUR)",
+                "Birim Fiyat",
+                "Para Birimi",
+                "TL Kuru",
                 "Teklif Birimi",
                 "Paket İçeriği",
-                "Nakliye (Dahil/Hariç)",
+                "Nakliye Durumu",
                 "Nakliye Tutarı (TL)",
-                "Vade / Ödeme Notu",
+                "Vade / Ödeme",
                 "Teslim Süresi",
                 "Geçerlilik Tarihi",
-                "Teklif Notu / Link",
+                "Not",
             ]
         )
         for it in items:
             writer.writerow(
                 [
-                    it.row_index,
+                    f"K-{it.row_index:03d}",
                     it.raw_name,
                     it.brand_spec,
                     it.quantity,
                     it.unit,
-                    it.notes,
                     supplier.strip(),
                     "",
                     "TRY",
+                    "1",
                     it.unit,
                     "1",
+                    "Dahil",
+                    "0",
                     "",
                     "",
                     "",
-                    "",
-                    "",
-                    "",
+                    it.notes,
                 ]
             )
         csv_bytes = buf.getvalue().encode("utf-8-sig")
@@ -512,7 +537,7 @@ async def generate_rfq_request(
             io.BytesIO(csv_bytes),
             media_type="text/csv; charset=utf-8",
             headers={
-                "Content-Disposition": f'attachment; filename="rfq_talep_{job_id}.csv"'
+                "Content-Disposition": f'attachment; filename="teklif_sablonu_{job_id}.csv"'
             },
         )
 
@@ -541,9 +566,58 @@ async def generate_rfq_request(
     }
 
 
+@app.post("/api/jobs/{job_id}/items/{item_id}/web-check")
+async def item_optional_web_check(
+    job_id: str,
+    item_id: str,
+    payload: Optional[CompareRequest] = None,
+):
+    """Tek bir kalem için opsiyonel açık web referans kontrolü; boş sonuçta kırmızı hata üretmez."""
+    db = get_db()
+    if not db.get_job(job_id):
+        raise HTTPException(status_code=404, detail="İş kaydı bulunamadı.")
+    items = db.get_job_items(job_id)
+    target_item = next((it for it in items if it.item_id == item_id), None)
+    if not target_item:
+        raise HTTPException(status_code=404, detail="Kalem bulunamadı.")
+
+    req = payload or CompareRequest()
+    connectors = get_connectors_by_keys(req.sources)
+    semaphore = asyncio.Semaphore(settings.max_concurrent_requests)
+
+    async def _run_one(conn):
+        async with semaphore:
+            return await _fetch_web_offer_with_cache(conn, target_item, req.use_cache)
+
+    auto_offers = await asyncio.gather(*[_run_one(c) for c in connectors])
+    existing_manual = [
+        o for o in db.get_job_offers(job_id, item_id=item_id) if o.is_manual
+    ]
+    evaluated = evaluate_item_offers(target_item, list(auto_offers) + existing_manual)
+    # Gürültüyü önlemek için doğrulanamayan boş web satırlarını kaydetme
+    clean_offers = [
+        o for o in evaluated if o.is_manual or o.status != PriceStatus.UNVERIFIED.value
+    ]
+    found_web_count = sum(1 for o in clean_offers if not o.is_manual)
+    db.save_item_offers(job_id, item_id, clean_offers, preserve_manual=True)
+
+    msg = (
+        f"{found_web_count} açık web kaynağından referans fiyat bulundu."
+        if found_web_count > 0
+        else "Açık web kataloğunda uygun ürün bulunamadı — RFQ Hazır / Teklif Bekleniyor."
+    )
+    return {
+        "item_id": item_id,
+        "found_count": found_web_count,
+        "status": "found" if found_web_count > 0 else RFQItemState.WAITING.value,
+        "message": msg,
+        "job": _build_job_detail(job_id),
+    }
+
+
 @app.post("/api/jobs/{job_id}/compare", response_model=JobDetailResponse)
 async def compare_job(job_id: str, payload: Optional[CompareRequest] = None):
-    """Opsiyonel açık web kaynaklarından referans fiyat kontrolü yapar ve mevcut RFQ teklifleriyle kıyaslar."""
+    """Opsiyonel toplu açık web referans kontrolü (varsayılan RFQ akışında zorunlu değildir)."""
     db = get_db()
     if not db.get_job(job_id):
         raise HTTPException(status_code=404, detail="İş kaydı bulunamadı.")
@@ -556,60 +630,22 @@ async def compare_job(job_id: str, payload: Optional[CompareRequest] = None):
     connectors = get_connectors_by_keys(req.sources)
     semaphore = asyncio.Semaphore(settings.max_concurrent_requests)
 
-    async def _fetch_one(connector, item) -> OfferResult:
-        query_norm = fold_tr(f"{item.raw_name} {item.brand_spec} {item.unit}")
-        mode_tag = "demo" if settings.demo_mode else "live"
-        cache_key_query = f"{mode_tag}:{query_norm}"
-
-        if req.use_cache and settings.cache_ttl_seconds > 0:
-            cached = db.get_cached_offer(connector.source_key, cache_key_query)
-            if cached is not None:
-                return cached
-
+    async def _run_one(conn, item):
         async with semaphore:
-            offer = await connector.search(item, demo_mode=settings.demo_mode)
+            return await _fetch_web_offer_with_cache(conn, item, req.use_cache)
 
-        if req.use_cache:
-            if offer.status != PriceStatus.UNVERIFIED.value and settings.cache_ttl_seconds > 0:
-                db.set_cached_offer(
-                    connector.source_key,
-                    cache_key_query,
-                    offer,
-                    ttl_seconds=settings.cache_ttl_seconds,
-                )
-            elif (
-                offer.status == PriceStatus.UNVERIFIED.value
-                and settings.negative_cache_ttl_seconds > 0
-            ):
-                db.set_cached_offer(
-                    connector.source_key,
-                    cache_key_query,
-                    offer,
-                    ttl_seconds=settings.negative_cache_ttl_seconds,
-                )
-        return offer
-
-    # Tüm mevcut manuel RFQ tekliflerini koru
     existing_manual_by_item: Dict[str, List[OfferResult]] = {}
     for o in db.get_job_offers(job_id):
         if o.is_manual and o.item_id:
             existing_manual_by_item.setdefault(o.item_id, []).append(o)
 
     for item in items:
-        tasks = [_fetch_one(conn, item) for conn in connectors]
-        auto_offers = await asyncio.gather(*tasks)
+        auto_offers = await asyncio.gather(*[_run_one(conn, item) for conn in connectors])
         combined = list(auto_offers) + existing_manual_by_item.get(item.item_id or "", [])
         evaluated = evaluate_item_offers(item, combined)
         db.save_item_offers(job_id, item.item_id or "", evaluated, preserve_manual=True)
 
     db.update_job_status(job_id, JobStatus.COMPARED)
-    logger.info(
-        "Referans fiyat kontrolü tamamlandı: job_id=%s items=%d sources=%d demo=%s",
-        job_id,
-        len(items),
-        len(connectors),
-        settings.demo_mode,
-    )
     return _build_job_detail(job_id)
 
 
@@ -633,9 +669,108 @@ async def add_manual_rfq(job_id: str, payload: ManualRFQRequest):
 
     if db.get_job(job_id)["status"] == JobStatus.PARSED.value:
         db.update_job_status(job_id, JobStatus.COMPARED)
-
-    logger.info("Tedarikçi teklifi (RFQ) eklendi: job_id=%s item_id=%s", job_id, payload.item_id)
     return _build_job_detail(job_id)
+
+
+@app.post("/api/jobs/{job_id}/quotes/bulk", response_model=JobDetailResponse)
+async def add_bulk_quotes(job_id: str, payload: BulkQuotesRequest):
+    db = get_db()
+    if not db.get_job(job_id):
+        raise HTTPException(status_code=404, detail="İş kaydı bulunamadı.")
+    items_map = {it.item_id: it for it in db.get_job_items(job_id) if it.item_id}
+    touched_ids: Set[str] = set()
+
+    for req in payload.quotes:
+        target = items_map.get(req.item_id)
+        if not target:
+            continue
+        offer = build_manual_offer(req, target)
+        if payload.upsert_by_supplier:
+            db.upsert_manual_offer(job_id, offer)
+        else:
+            db.add_manual_offer(job_id, offer)
+        touched_ids.add(req.item_id)
+
+    for iid in touched_ids:
+        item_offers = db.get_job_offers(job_id, item_id=iid)
+        evaluated = evaluate_item_offers(items_map[iid], item_offers)
+        db.update_item_winner_flags(job_id, evaluated)
+
+    if touched_ids and db.get_job(job_id)["status"] == JobStatus.PARSED.value:
+        db.update_job_status(job_id, JobStatus.COMPARED)
+    logger.info("Toplu teklif kaydedildi: job_id=%s count=%d", job_id, len(payload.quotes))
+    return _build_job_detail(job_id)
+
+
+@app.post("/api/jobs/{job_id}/quotes/import", response_model=QuoteImportResponse)
+async def import_quotes_template(
+    job_id: str,
+    file: UploadFile = File(...),
+    confirm: bool = Query(default=False),
+    default_supplier: str = Query(default=""),
+):
+    db = get_db()
+    if not db.get_job(job_id):
+        raise HTTPException(status_code=404, detail="İş kaydı bulunamadı.")
+
+    raw_name = file.filename or "teklif.xlsx"
+    ext = Path(raw_name).suffix.lower()
+    if ext not in {".xlsx", ".csv"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Teklif şablonu içe aktarımı yalnızca .xlsx ve .csv dosyalarını destekler.",
+        )
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Yüklenen dosya boş.")
+    if len(content) > settings.max_upload_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Dosya boyutu limiti aşıldı (Maksimum {settings.max_upload_mb} MB).",
+        )
+
+    items = db.get_job_items(job_id)
+    preview_rows, valid_requests = parse_quote_import_file(
+        file_bytes=content,
+        file_ext=ext,
+        items=items,
+        default_supplier=default_supplier,
+    )
+
+    matched_cnt = sum(1 for r in preview_rows if r.status == "matched")
+    warning_cnt = sum(1 for r in preview_rows if r.status == "warning")
+    error_cnt = sum(1 for r in preview_rows if r.status == "error")
+    skipped_cnt = sum(1 for r in preview_rows if r.status == "skipped")
+
+    job_detail: Optional[JobDetailResponse] = None
+    if confirm and valid_requests:
+        items_map = {it.item_id: it for it in items if it.item_id}
+        touched: Set[str] = set()
+        for req in valid_requests:
+            target = items_map.get(req.item_id)
+            if not target:
+                continue
+            offer = build_manual_offer(req, target)
+            db.upsert_manual_offer(job_id, offer)
+            touched.add(req.item_id)
+        for iid in touched:
+            item_offers = db.get_job_offers(job_id, item_id=iid)
+            evaluated = evaluate_item_offers(items_map[iid], item_offers)
+            db.update_item_winner_flags(job_id, evaluated)
+        db.update_job_status(job_id, JobStatus.COMPARED)
+        job_detail = _build_job_detail(job_id)
+        logger.info("Teklif şablonu içe aktarıldı: job_id=%s imported=%d", job_id, len(valid_requests))
+
+    return QuoteImportResponse(
+        committed=bool(confirm and valid_requests),
+        matched_count=matched_cnt,
+        warning_count=warning_cnt,
+        error_count=error_cnt,
+        skipped_count=skipped_cnt,
+        rows=preview_rows,
+        job=job_detail,
+    )
 
 
 @app.put("/api/jobs/{job_id}/manual-rfq/{offer_id}", response_model=JobDetailResponse)
@@ -657,8 +792,6 @@ async def edit_manual_rfq(job_id: str, offer_id: str, payload: ManualRFQRequest)
     item_offers = db.get_job_offers(job_id, item_id=affected_item_id)
     evaluated = evaluate_item_offers(target_item, item_offers)
     db.update_item_winner_flags(job_id, evaluated)
-
-    logger.info("Tedarikçi teklifi güncellendi: job_id=%s offer_id=%s", job_id, offer_id)
     return _build_job_detail(job_id)
 
 
@@ -681,8 +814,6 @@ async def select_offer(job_id: str, offer_id: str):
 
     if db.get_job(job_id)["status"] == JobStatus.PARSED.value:
         db.update_job_status(job_id, JobStatus.COMPARED)
-
-    logger.info("Teklif seçimi güncellendi: job_id=%s offer_id=%s", job_id, offer_id)
     return _build_job_detail(job_id)
 
 
@@ -702,9 +833,86 @@ async def delete_manual_rfq(job_id: str, offer_id: str):
         remaining = db.get_job_offers(job_id, item_id=affected_item_id)
         evaluated = evaluate_item_offers(target_item, remaining)
         db.update_item_winner_flags(job_id, evaluated)
-
-    logger.info("Manuel RFQ silindi: job_id=%s offer_id=%s", job_id, offer_id)
     return _build_job_detail(job_id)
+
+
+@app.get("/api/jobs/{job_id}/backup")
+async def download_job_backup(job_id: str):
+    """Render Free uyku/restart riskine karşı oturumun tam JSON yedeğini indirir."""
+    db = get_db()
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="İş kaydı bulunamadı.")
+    items = db.get_job_items(job_id)
+    offers = db.get_job_offers(job_id)
+    payload = JobBackupPayload(
+        backup_version="1.0",
+        exported_at=now_utc_iso(),
+        filename_masked=job["filename_masked"],
+        file_ext=job["file_ext"],
+        status=job["status"],
+        warnings=job["warnings"],
+        items=items,
+        offers=offers,
+    )
+    body = json.dumps(payload.model_dump(), ensure_ascii=False, indent=2).encode("utf-8")
+    return StreamingResponse(
+        io.BytesIO(body),
+        media_type="application/json; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="oturum_yedek_{job_id}.json"'
+        },
+    )
+
+
+@app.post("/api/jobs/restore", response_model=JobDetailResponse)
+async def restore_job_from_file(file: UploadFile = File(...)):
+    """İndirilmiş .json veya .xlsx yedeğinden oturumu ve teklifleri geri yükler."""
+    raw_name = file.filename or "yedek.json"
+    ext = Path(raw_name).suffix.lower()
+    if ext not in {".json", ".xlsx"}:
+        raise HTTPException(
+            status_code=400,
+            detail="Geri yükleme için .json veya .xlsx yedek dosyası seçin.",
+        )
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Yedek dosyası boş.")
+
+    try:
+        if ext == ".json":
+            payload = JobBackupPayload(**json.loads(content.decode("utf-8")))
+        else:
+            payload = extract_backup_from_xlsx(content, filename_masked=mask_filename(raw_name))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Yedek dosyası okunamadı ({exc.__class__.__name__}).")
+
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="Yedek dosyasında malzeme kalemi bulunamadı.")
+
+    db = get_db()
+    new_job_id = db.restore_job_backup(payload)
+    for item in db.get_job_items(new_job_id):
+        item_offers = db.get_job_offers(new_job_id, item_id=item.item_id)
+        if item_offers:
+            evaluated = evaluate_item_offers(item, item_offers)
+            db.update_item_winner_flags(new_job_id, evaluated)
+    return _build_job_detail(new_job_id)
+
+
+@app.post("/api/jobs/restore-json", response_model=JobDetailResponse)
+async def restore_job_from_json(payload: JobBackupPayload):
+    """Tarayıcı localStorage oturum snapshot'ından tek tıkla geri yükleme."""
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="Geri yüklenecek kalem bulunamadı.")
+    db = get_db()
+    new_job_id = db.restore_job_backup(payload)
+    for item in db.get_job_items(new_job_id):
+        item_offers = db.get_job_offers(new_job_id, item_id=item.item_id)
+        if item_offers:
+            evaluated = evaluate_item_offers(item, item_offers)
+            db.update_item_winner_flags(new_job_id, evaluated)
+    return _build_job_detail(new_job_id)
 
 
 @app.get("/api/export")
@@ -717,313 +925,25 @@ async def export_job(
     db.update_job_status(job_id, JobStatus.EXPORTED)
     logger.info("Dışa aktarım yapıldı: job_id=%s format=%s", job_id, format)
 
-    # Matriste yer alacak tedarikçi/kaynak listesi (doğrulanmamış gürültü hariç)
-    matrix_suppliers: List[str] = []
-    seen_sup: Set[str] = set()
-    for ic in detail.items:
-        for o in ic.offers:
-            if o.status == PriceStatus.UNVERIFIED.value:
-                continue
-            sup = (o.supplier_name or o.source_name).strip()
-            if sup and sup not in seen_sup:
-                seen_sup.add(sup)
-                matrix_suppliers.append(sup)
-
-    def _offer_for_supplier(offers: List[OfferResult], sup: str) -> Optional[OfferResult]:
-        matching = [
-            o
-            for o in offers
-            if o.status != PriceStatus.UNVERIFIED.value
-            and (o.supplier_name or o.source_name).strip() == sup
-        ]
-        if not matching:
-            return None
-        matching.sort(
-            key=lambda x: (
-                0 if (x.is_selected or x.is_cheapest_winner) else 1,
-                x.estimated_total_try if x.estimated_total_try is not None else float("inf"),
-            )
-        )
-        return matching[0]
-
     if format == "csv":
-        buf = io.StringIO()
-        writer = csv.writer(buf, delimiter=";")
-        header = [
-            "Sıra",
-            "Malzeme Adı",
-            "Marka/Özellik",
-            "Miktar",
-            "Talep Birimi",
-            "RFQ Durumu",
-        ]
-        for sup in matrix_suppliers:
-            header.append(f"{sup} Teklifi")
-        header.extend(
-            [
-                "Seçilen Tedarikçi",
-                "Normalize Birim Fiyat (TL)",
-                "Normalize Birim",
-                "Nakliye",
-                "Toplam Maliyet (TL)",
-                "Vade / Ödeme",
-                "Teslim Süresi",
-                "Geçerlilik Tarihi",
-                "Notlar / Link",
-            ]
-        )
-        writer.writerow(header)
-
-        for ic in detail.items:
-            row = [
-                ic.item.row_index,
-                ic.item.raw_name,
-                ic.item.brand_spec,
-                ic.item.quantity,
-                ic.item.unit,
-                ic.rfq_state,
-            ]
-            for sup in matrix_suppliers:
-                o = _offer_for_supplier(ic.offers, sup)
-                if o and o.normalized_unit_price is not None:
-                    row.append(
-                        f"{o.normalized_unit_price:.2f} TL/{o.normalized_unit} | Toplam: {o.estimated_total_try:.2f} TL"
-                    )
-                elif o:
-                    row.append(f"{o.raw_price} {o.currency} ({o.status})")
-                else:
-                    row.append("")
-            w = ic.winner
-            row.extend(
-                [
-                    (w.supplier_name or w.source_name) if w else "Seçilmedi",
-                    round(w.normalized_unit_price, 2)
-                    if (w and w.normalized_unit_price is not None)
-                    else "",
-                    f"TL/{w.normalized_unit}" if (w and w.normalized_unit) else "",
-                    _shipping_label(w) if w else "",
-                    ic.estimated_line_total if ic.estimated_line_total is not None else "",
-                    w.payment_terms if w else "",
-                    w.delivery_time if w else "",
-                    w.valid_until if w else "",
-                    " | ".join(x for x in [w.notes if w else "", w.source_url if w else ""] if x),
-                ]
-            )
-            writer.writerow(row)
-
-        csv_bytes = buf.getvalue().encode("utf-8-sig")
+        csv_bytes = build_export_csv(detail)
         return StreamingResponse(
             io.BytesIO(csv_bytes),
             media_type="text/csv; charset=utf-8",
             headers={
-                "Content-Disposition": f'attachment; filename="rfq_matris_{job_id}.csv"'
+                "Content-Disposition": f'attachment; filename="rfq_karsilastirma_{job_id}.csv"'
             },
         )
 
-    # Excel (.xlsx) — 3 çalışma sayfası
-    wb = Workbook()
-    header_fill = PatternFill(start_color="0F2942", end_color="0F2942", fill_type="solid")
-    header_font = Font(color="FFFFFF", bold=True)
-    winner_fill = PatternFill(start_color="E6F4EA", end_color="E6F4EA", fill_type="solid")
-    warn_fill = PatternFill(start_color="FFF4E5", end_color="FFF4E5", fill_type="solid")
-
-    # Sayfa 1: Seçilen Teklif Özeti
-    ws1 = wb.active
-    ws1.title = "Seçilen Teklif Özeti"
-    headers1 = [
-        "Sıra",
-        "Malzeme Adı",
-        "Marka / Özellik",
-        "Miktar",
-        "Talep Birimi",
-        "RFQ Durumu",
-        "Seçilen Tedarikçi",
-        "Teklif Fiyatı",
-        "Para Birimi",
-        "Normalize Birim Fiyat (TL)",
-        "Normalize Birim",
-        "Nakliye",
-        "Toplam Maliyet (TL)",
-        "Vade / Ödeme",
-        "Teslim Süresi",
-        "Geçerlilik Tarihi",
-        "Notlar / Link",
-    ]
-    ws1.append(headers1)
-    for cell in ws1[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    for ic in detail.items:
-        w = ic.winner
-        ws1.append(
-            [
-                ic.item.row_index,
-                ic.item.raw_name,
-                ic.item.brand_spec,
-                ic.item.quantity,
-                ic.item.unit,
-                ic.rfq_state,
-                (w.supplier_name or w.source_name) if w else "Teklif Bekleniyor",
-                w.raw_price if w else None,
-                w.currency if w else "",
-                round(w.normalized_unit_price, 2)
-                if (w and w.normalized_unit_price is not None)
-                else None,
-                f"TL/{w.normalized_unit}" if (w and w.normalized_unit) else "",
-                _shipping_label(w) if w else "",
-                ic.estimated_line_total,
-                w.payment_terms if w else "",
-                w.delivery_time if w else "",
-                w.valid_until if w else "",
-                " | ".join(x for x in [w.notes if w else "", w.source_url if w else ""] if x),
-            ]
-        )
-        cur_row = ws1[ws1.max_row]
-        fill = winner_fill if w else warn_fill
-        for c in cur_row:
-            c.fill = fill
-
-    # Sayfa 2: Tedarikçi Teklif Matrisi (yan yana)
-    ws2 = wb.create_sheet(title="Tedarikçi Teklif Matrisi")
-    headers2 = ["Sıra", "Malzeme Adı", "Marka / Özellik", "Miktar", "Talep Birimi"]
-    for sup in matrix_suppliers:
-        headers2.append(f"{sup} - Birim (TL)")
-        headers2.append(f"{sup} - Toplam & Şartlar")
-    headers2.extend(["Seçilen Tedarikçi", "Seçilen Toplam (TL)", "Notlar"])
-    ws2.append(headers2)
-    for cell in ws2[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    for ic in detail.items:
-        row_vals = [
-            ic.item.row_index,
-            ic.item.raw_name,
-            ic.item.brand_spec,
-            ic.item.quantity,
-            ic.item.unit,
-        ]
-        winner_col_indices: List[int] = []
-        col_cursor = 6
-        for sup in matrix_suppliers:
-            o = _offer_for_supplier(ic.offers, sup)
-            if o and o.normalized_unit_price is not None:
-                unit_txt = f"{o.normalized_unit_price:.2f} TL/{o.normalized_unit}"
-                terms = [_shipping_label(o)]
-                if o.payment_terms:
-                    terms.append(f"Vade: {o.payment_terms}")
-                if o.delivery_time:
-                    terms.append(f"Teslim: {o.delivery_time}")
-                if o.valid_until:
-                    terms.append(f"Geç.: {o.valid_until}")
-                tot_txt = f"{o.estimated_total_try:.2f} TL | " + " · ".join(terms)
-                row_vals.extend([unit_txt, tot_txt])
-                if o.is_cheapest_winner or o.is_selected:
-                    winner_col_indices.extend([col_cursor, col_cursor + 1])
-            elif o:
-                row_vals.extend([o.status, o.unit_warning_reason or o.notes])
-            else:
-                row_vals.extend(["-", "-"])
-            col_cursor += 2
-
-        w = ic.winner
-        row_vals.extend(
-            [
-                (w.supplier_name or w.source_name) if w else "",
-                ic.estimated_line_total,
-                w.notes if w else ic.item.notes,
-            ]
-        )
-        ws2.append(row_vals)
-        for ci in winner_col_indices:
-            ws2.cell(row=ws2.max_row, column=ci).fill = winner_fill
-
-    # Sayfa 3: Tüm Teklif Detayları
-    ws3 = wb.create_sheet(title="Tüm Teklif Detayları")
-    headers3 = [
-        "Sıra",
-        "Malzeme Adı",
-        "Tedarikçi / Kaynak",
-        "Tür",
-        "Ham Fiyat",
-        "Para Birimi",
-        "TL Kuru",
-        "Teklif Birimi",
-        "Paket İçeriği",
-        "Normalize Birim Fiyat (TL)",
-        "Birim",
-        "Nakliye",
-        "Nakliye Tutarı (TL)",
-        "Toplam Maliyet (TL)",
-        "Vade / Ödeme",
-        "Teslim Süresi",
-        "Geçerlilik Tarihi",
-        "Birim Uyarısı",
-        "Durum",
-        "Seçilen",
-        "Link / Kaynak URL",
-        "Tarih (UTC)",
-        "Notlar",
-    ]
-    ws3.append(headers3)
-    for cell in ws3[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center")
-
-    for ic in detail.items:
-        for o in ic.offers:
-            if o.status == PriceStatus.UNVERIFIED.value:
-                continue
-            ws3.append(
-                [
-                    ic.item.row_index,
-                    ic.item.raw_name,
-                    o.supplier_name or o.source_name,
-                    "Tedarikçi RFQ" if o.is_manual else "Web Referans",
-                    o.raw_price,
-                    o.currency,
-                    o.fx_rate,
-                    o.offer_unit,
-                    o.pack_size,
-                    round(o.normalized_unit_price, 2) if o.normalized_unit_price is not None else None,
-                    f"TL/{o.normalized_unit}" if o.normalized_unit else "",
-                    _shipping_label(o),
-                    o.shipping_cost,
-                    o.estimated_total_try,
-                    o.payment_terms,
-                    o.delivery_time,
-                    o.valid_until,
-                    o.unit_warning_reason if o.unit_warning else "",
-                    o.status,
-                    "EVET" if (o.is_cheapest_winner or o.is_selected) else "",
-                    o.source_url or "",
-                    o.fetched_at or "",
-                    o.notes,
-                ]
-            )
-            if o.is_cheapest_winner or o.is_selected:
-                for c in ws3[ws3.max_row]:
-                    c.fill = winner_fill
-            elif o.unit_warning:
-                for c in ws3[ws3.max_row]:
-                    c.fill = warn_fill
-
-    for ws in (ws1, ws2, ws3):
-        for col in ws.columns:
-            max_len = max((len(str(c.value or "")) for c in col), default=10)
-            ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 2, 12), 45)
-
-    out = io.BytesIO()
-    wb.save(out)
-    out.seek(0)
+    rfq_text = _build_rfq_request_text(
+        job_id=job_id,
+        items=[ic.item for ic in detail.items],
+    )
+    xlsx_bytes = build_export_xlsx(detail, rfq_text=rfq_text)
     return StreamingResponse(
-        out,
+        io.BytesIO(xlsx_bytes),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={
-            "Content-Disposition": f'attachment; filename="rfq_matris_{job_id}.xlsx"'
+            "Content-Disposition": f'attachment; filename="rfq_karsilastirma_{job_id}.xlsx"'
         },
     )

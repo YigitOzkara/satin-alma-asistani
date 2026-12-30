@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 from app.config import settings
-from app.models import JobStatus, MaterialItem, OfferResult
+from app.models import JobBackupPayload, JobStatus, MaterialItem, OfferResult
 
 _lock = threading.Lock()
 
@@ -534,6 +534,169 @@ class Database:
                 (now_utc_iso(), job_id),
             )
             return item_id
+
+    def upsert_manual_offer(self, job_id: str, offer: OfferResult) -> str:
+        """Aynı kalem + aynı tedarikçi için mevcut manuel teklifi günceller, yoksa ekler."""
+        sup_norm = (offer.supplier_name or offer.source_name).strip().lower()
+        with _lock, self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT offer_id FROM item_offers
+                WHERE job_id = ? AND item_id = ? AND is_manual = 1
+                  AND LOWER(TRIM(supplier_name)) = ?
+                LIMIT 1
+                """,
+                (job_id, offer.item_id, sup_norm),
+            ).fetchone()
+            if row:
+                offer_id = row["offer_id"]
+                conn.execute(
+                    """
+                    UPDATE item_offers
+                    SET source_name = ?, supplier_name = ?, product_title = ?,
+                        raw_price = ?, currency = ?, fx_rate = ?, offer_unit = ?,
+                        pack_size = ?, shipping_type = ?, shipping_cost = ?,
+                        payment_terms = ?, delivery_time = ?, valid_until = ?,
+                        source_url = ?, fetched_at = ?, notes = ?
+                    WHERE job_id = ? AND offer_id = ? AND is_manual = 1
+                    """,
+                    (
+                        offer.source_name,
+                        offer.supplier_name or offer.source_name,
+                        offer.product_title,
+                        offer.raw_price,
+                        offer.currency,
+                        float(offer.fx_rate or 1.0),
+                        offer.offer_unit,
+                        offer.pack_size,
+                        offer.shipping_type or "belirtilmedi",
+                        float(offer.shipping_cost or 0.0),
+                        offer.payment_terms or "",
+                        offer.delivery_time or "",
+                        offer.valid_until or "",
+                        offer.source_url,
+                        offer.fetched_at,
+                        offer.notes,
+                        job_id,
+                        offer_id,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE jobs SET updated_at = ? WHERE job_id = ?",
+                    (now_utc_iso(), job_id),
+                )
+                return offer_id
+
+        return self.add_manual_offer(job_id, offer)
+
+    def restore_job_backup(self, payload: JobBackupPayload) -> str:
+        """JSON veya XLSX yedeğinden yeni bir iş kaydı, kalemler ve teklifler oluşturur."""
+        job_id = uuid.uuid4().hex[:12]
+        ts = now_utc_iso()
+        warnings_json = json.dumps(payload.warnings or [], ensure_ascii=False)
+        id_map: Dict[str, str] = {}
+        row_map: Dict[int, str] = {}
+
+        with _lock, self._conn() as conn:
+            status_val = (
+                payload.status
+                if payload.status in {s.value for s in JobStatus}
+                else JobStatus.PARSED.value
+            )
+            conn.execute(
+                """
+                INSERT INTO jobs (job_id, filename_masked, file_ext, status, warnings_json, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    payload.filename_masked or "yedek_oturum.json",
+                    payload.file_ext or ".json",
+                    status_val,
+                    warnings_json,
+                    ts,
+                    ts,
+                ),
+            )
+            for idx, item in enumerate(payload.items, start=1):
+                new_item_id = uuid.uuid4().hex[:12]
+                if item.item_id:
+                    id_map[item.item_id] = new_item_id
+                row_map[item.row_index or idx] = new_item_id
+                row_map[idx] = new_item_id
+                conn.execute(
+                    """
+                    INSERT INTO job_items (item_id, job_id, row_index, raw_name, brand_spec, quantity, unit, notes)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_item_id,
+                        job_id,
+                        idx,
+                        item.raw_name,
+                        item.brand_spec,
+                        float(item.quantity),
+                        item.unit,
+                        item.notes,
+                    ),
+                )
+
+            for o in payload.offers:
+                mapped_item_id = id_map.get(o.item_id or "")
+                if not mapped_item_id and o.item_id and o.item_id.startswith("ROW:"):
+                    try:
+                        mapped_item_id = row_map.get(int(o.item_id.split(":", 1)[1]))
+                    except ValueError:
+                        mapped_item_id = None
+                if not mapped_item_id:
+                    continue
+                new_offer_id = uuid.uuid4().hex[:12]
+                conn.execute(
+                    """
+                    INSERT INTO item_offers (
+                        offer_id, job_id, item_id, source_key, source_name, supplier_name,
+                        is_manual, product_title, raw_price, currency, fx_rate, offer_unit,
+                        pack_size, normalized_unit, normalized_unit_price, shipping_type,
+                        shipping_cost, payment_terms, delivery_time, valid_until,
+                        estimated_total_try, unit_warning, unit_warning_reason,
+                        confidence_score, status, source_url, fetched_at, notes,
+                        is_cheapest_winner, is_selected
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_offer_id,
+                        job_id,
+                        mapped_item_id,
+                        o.source_key or "manual_rfq",
+                        o.source_name,
+                        o.supplier_name or o.source_name,
+                        int(o.is_manual),
+                        o.product_title,
+                        o.raw_price,
+                        o.currency or "TRY",
+                        float(o.fx_rate or 1.0),
+                        o.offer_unit,
+                        o.pack_size,
+                        o.normalized_unit,
+                        o.normalized_unit_price,
+                        o.shipping_type or "belirtilmedi",
+                        float(o.shipping_cost or 0.0),
+                        o.payment_terms or "",
+                        o.delivery_time or "",
+                        o.valid_until or "",
+                        o.estimated_total_try,
+                        int(o.unit_warning),
+                        o.unit_warning_reason,
+                        float(o.confidence_score),
+                        o.status,
+                        o.source_url,
+                        o.fetched_at or ts,
+                        o.notes,
+                        int(o.is_cheapest_winner),
+                        int(o.is_selected),
+                    ),
+                )
+        return job_id
 
     def set_selected_offer(self, job_id: str, offer_id: str) -> Optional[str]:
         """Bir teklifi seçili olarak işaretler; aynı kalemdeki diğer seçim bayraklarını temizler."""
